@@ -81,6 +81,12 @@ CMAKE
         bash -c "[ \"\$($RUNTIME run --rm $(img builder) id -u)\" != 0 ]"
 }
 
+t_toolbox_drun_home() {
+    local dir; dir=$(mktemp -d "$TMP/drun.XXXXXX")
+    check "drun keeps dotfiles out of \$PWD" bash -c \
+        "cd '$dir' && RUNTIME=$RUNTIME '$PWD/bin/drun' $(img toolbox) sh -c 'touch ~/.probe && git config --global user.name x' && [ -z \"\$(ls -A)\" ]"
+}
+
 t_nettools() {
     check "nettools has dig/tcpdump/nmap/mtr" \
         rt run --rm "$(img nettools)" sh -c 'command -v dig && command -v tcpdump && command -v nmap && command -v mtr && command -v iperf3'
@@ -89,6 +95,7 @@ t_nettools() {
 t_toolbox() {
     check "toolbox has rg/fd/jq/yq/fzf/bat" \
         rt run --rm "$(img toolbox)" sh -c 'rg --version && fd --version && jq --version && yq --version && fzf --version && bat --version'
+    t_toolbox_drun_home
 }
 
 t_dbclients() {
@@ -119,6 +126,15 @@ t_http-echo() {
 try: u.urlopen("http://127.0.0.1:8080/status/418")
 except e.HTTPError as x: raise SystemExit(0 if x.code == 418 else 1)
 raise SystemExit(1)'
+    check "http-echo rejects bad Content-Length with 400" rt exec "$c" python -c \
+        'import http.client as h
+c = h.HTTPConnection("127.0.0.1", 8080); c.putrequest("POST", "/")
+c.putheader("Content-Length", "abc"); c.endheaders()
+raise SystemExit(0 if c.getresponse().status == 400 else 1)'
+    check "http-echo /status/204 has no body" rt exec "$c" python -c \
+        'import http.client as h
+c = h.HTTPConnection("127.0.0.1", 8080); c.request("GET", "/status/204"); r = c.getresponse()
+raise SystemExit(0 if r.status == 204 and r.getheader("Content-Length") is None and r.read() == b"" else 1)'
     check "http-echo stops quickly" stops_fast "$c"
     cleanup "$c"
 }
