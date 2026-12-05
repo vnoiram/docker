@@ -34,7 +34,12 @@ class EchoHandler(BaseHTTPRequestHandler):
             if not 100 <= status <= 599:
                 status = 400
 
-        length = min(int(self.headers.get("Content-Length") or 0), MAX_BODY)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send(400, b"invalid Content-Length\n", "text/plain")
+            return
+        length = min(length, MAX_BODY)
         body = self.rfile.read(length) if length > 0 else b""
 
         payload = {
@@ -52,6 +57,10 @@ class EchoHandler(BaseHTTPRequestHandler):
 
     def _send(self, status, data, ctype):
         self.send_response(status)
+        # 1xx, 204 and 304 responses must not carry a body (RFC 9110).
+        if status < 200 or status in (204, 304):
+            self.end_headers()
+            return
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
