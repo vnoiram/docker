@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Inspect untrusted files in a locked-down container.
+#
+#   dsandbox [options] <file-or-dir> [command...]
+#
+# The target is mounted read-only under /input. Inside the container:
+#   - no network, read-only root filesystem, all capabilities dropped,
+#     no-new-privileges, pids/memory/cpu limits
+#   - /tmp is a small tmpfs (scratch space, noexec)
+#   - runs as the calling host user, never as root
+#
+# Options:
+#   -o DIR      mount DIR writable at /out (to extract files to)
+#   -i IMAGE    image to use (default: local/sandbox:latest)
+#   -m SIZE     memory limit (default: 1g)
+#   -h          show this help
+#
+# Environment: RUNTIME (docker or podman, auto-detected, docker preferred)
+set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
+
+image=local/sandbox:latest
+outdir=""
+memory=1g
+while getopts ":o:i:m:h" opt; do
+    case $opt in
+        o) outdir=$OPTARG ;;
+        i) image=$OPTARG ;;
+        m) memory=$OPTARG ;;
+        h) usage; exit 0 ;;
+        :) echo "dsandbox: -$OPTARG needs a value" >&2; exit 2 ;;
+        *) echo "dsandbox: unknown option -$OPTARG" >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+if [[ $# -lt 1 ]]; then
+    usage >&2
+    exit 2
+fi
+target=$1
+shift
+if [[ ! -e $target ]]; then
+    echo "dsandbox: no such file or directory: $target" >&2
+    exit 2
+fi
+target=$(realpath -- "$target")
+
+runtime=${RUNTIME:-}
+if [[ -z $runtime ]]; then
+    if command -v docker >/dev/null 2>&1; then runtime=docker
+    elif command -v podman >/dev/null 2>&1; then runtime=podman
+    else echo "dsandbox: neither docker nor podman found" >&2; exit 127
+    fi
+fi
+
+# shellcheck disable=SC2054  # commas belong to the --tmpfs option value
+args=(run --rm
+    --network none
+    --read-only
+    --cap-drop ALL
+    --security-opt no-new-privileges
+    --pids-limit 256
+    --memory "$memory"
+    --cpus 2
+    --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m
+    -e HOME=/tmp
+)
+
+if [[ -d $target ]]; then
+    args+=(-v "$target:/input:ro" -w /input)
+else
+    args+=(-v "$target:/input/$(basename -- "$target"):ro" -w /input)
+fi
+
+if [[ -n $outdir ]]; then
+    mkdir -p -- "$outdir"
+    args+=(-v "$(realpath -- "$outdir"):/out:rw")
+fi
+
+if [[ $("$runtime" --version 2>/dev/null) == *[Pp]odman* ]]; then
+    args+=(--userns=keep-id --security-opt label=disable)
+else
+    args+=(--user "$(id -u):$(id -g)")
+fi
+[[ -t 0 && -t 1 ]] && args+=(-it)
+
+exec "$runtime" "${args[@]}" "$image" "$@"
