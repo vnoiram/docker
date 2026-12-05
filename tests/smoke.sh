@@ -1,32 +1,19 @@
 #!/usr/bin/env bash
 # Smoke tests: build (unless SKIP_BUILD=1) and exercise each image briefly.
 #   ./tests/smoke.sh [image...]
+# Container-side snippets are single-quoted on purpose.
+# shellcheck disable=SC2016
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 
-RUNTIME=${RUNTIME:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}
-PREFIX=${PREFIX:-local}
-TAG=${TAG:-latest}
-TMP=tests/.tmp
-mkdir -p "$TMP"
+# shellcheck source=tests/lib.sh
+source tests/lib.sh
 
-pass=0
-fail=0
-failed=()
-
-img() { echo "$PREFIX/$1:$TAG"; }
-rt() { "$RUNTIME" "$@"; }
+img() { echo "$PREFIX/$1:${2:-$TAG}"; }
 cname() { echo "smoke-$1-$$"; }
 
-ok()   { echo "  ok   $*"; pass=$((pass + 1)); }
-ng()   { echo "  FAIL $*" >&2; fail=$((fail + 1)); failed+=("$*"); }
-check() { local desc=$1; shift; if "$@" >/dev/null 2>&1; then ok "$desc"; else ng "$desc"; fi; }
-
 cleanup() { rt rm -f "$@" >/dev/null 2>&1 || true; }
-
-# Wait until a command succeeds (max ~15s).
-wait_for() { local _; for _ in $(seq 1 30); do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
 
 # Stop must finish well before the runtime's 10s SIGKILL fallback.
 stops_fast() {
@@ -39,11 +26,17 @@ stops_fast() {
 
 build() {
     [[ ${SKIP_BUILD:-0} == 1 ]] && return 0
-    if [[ $1 == builder ]]; then
-        make --no-print-directory builder-base RUNTIME="$RUNTIME" PREFIX="$PREFIX" TAG="$TAG" >"$TMP/build-$1.log" 2>&1
-    else
-        make --no-print-directory "$1" RUNTIME="$RUNTIME" PREFIX="$PREFIX" TAG="$TAG" >"$TMP/build-$1.log" 2>&1
-    fi
+    make --no-print-directory "$1" RUNTIME="$RUNTIME" PREFIX="$PREFIX" TAG="$TAG" >"$TMP/build-$1.log" 2>&1
+}
+
+# Run a command in a throwaway user network; the network name is passed as $NET.
+with_net() {
+    local NET="smoke-net-$$"
+    rt network create "$NET" >/dev/null
+    "$@"
+    local rc=$?
+    rt network rm -f "$NET" >/dev/null 2>&1 || true
+    return $rc
 }
 
 t_alp-loop() {
@@ -154,22 +147,145 @@ t_sshd() {
     cleanup "$c"
 }
 
+t_builder-win() {
+    local src="$TMP/win"
+    mkdir -p "$src"
+    cat > "$src/main.cpp" <<'CPP'
+#include <iostream>
+#include <thread>
+int main() { std::thread t([] { std::cout << "hello from windows\n"; }); t.join(); }
+CPP
+    cat > "$src/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.21)
+project(hello CXX)
+add_executable(hello main.cpp)
+CMAKE
+    check "builder-win cross-compiles a static PE32+ exe (std::thread)" \
+        env -C "$src" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img builder win)" bash -c \
+        'cmake -S . -B build -G Ninja && cmake --build build && file build/hello.exe | grep -q "PE32+ executable" \
+         && ! x86_64-w64-mingw32-objdump -p build/hello.exe | grep -qiE "DLL Name: (libstdc|libgcc|libwinpthread)"'
+}
+
+t_secscan() {
+    local clean dirty
+    clean=$(mktemp -d "$TMP/secscan-clean.XXXXXX")
+    dirty=$(mktemp -d "$TMP/secscan-dirty.XXXXXX")
+    printf '#!/bin/sh\necho "hello"\n' > "$clean/ok.sh"
+    printf 'FROM alpine:3.25\nCMD ["true"]\n' > "$clean/Dockerfile"
+    # Built at runtime so this repository itself never contains a token-like string.
+    printf 'token = "ghp_%s"\n' "$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 36)" > "$dirty/config.py"
+    printf '#!/bin/sh\nrm -rf $1/tmp\n' > "$dirty/bad.sh"
+    git -C "$dirty" init -q && git -C "$dirty" add -A \
+        && git -C "$dirty" -c user.name=t -c user.email=t@example.com commit -qm init
+    local run=(env RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img secscan)")
+    check "secscan --help" "${run[@]}" --help
+    check "secscan passes a clean dir (offline)" \
+        env -C "$clean" "${run[@]}" --offline --skip trivy
+    check "secscan gitleaks finds a token in git history" \
+        bash -c "! env -C '$dirty' ${run[*]} --only gitleaks"
+    check "secscan shellcheck flags a bad script" \
+        bash -c "! env -C '$dirty' ${run[*]} --only shellcheck"
+    check "secscan rejects unknown scanner" \
+        bash -c "env -C '$clean' ${run[*]} --only nope; [ \$? -eq 2 ]"
+    check "secscan bundles trivy/semgrep/hadolint" \
+        rt run --rm --entrypoint sh "$(img secscan)" -c 'trivy --version && semgrep --version && hadolint --version && gitleaks version'
+}
+
+t_sandbox() {
+    local in out
+    in=$(mktemp -d "$TMP/sandbox-in.XXXXXX")
+    out=$(mktemp -d "$TMP/sandbox-out.XXXXXX")
+    echo "payload" > "$in/sample.txt"
+    local sb=(env RUNTIME="$RUNTIME" "$PWD/bin/dsandbox" -o "$out" "$in")
+    check "sandbox reads input" "${sb[@]}" sh -c 'grep -q payload /input/sample.txt'
+    check "sandbox has no network" "${sb[@]}" python3 -c '
+import socket
+try: socket.create_connection(("1.1.1.1", 53), 2)
+except OSError: raise SystemExit(0)
+raise SystemExit(1)'
+    check "sandbox root fs is read-only" "${sb[@]}" sh -c '! touch /probe'
+    check "sandbox input is read-only" "${sb[@]}" sh -c '! touch /input/probe'
+    check "sandbox /tmp is noexec" "${sb[@]}" sh -c 'cp /bin/busybox /tmp/x && ! /tmp/x true'
+    check "sandbox runs non-root with no capabilities" "${sb[@]}" sh -c \
+        '[ "$(id -u)" != 0 ] && grep -q "^CapEff:[[:space:]]*0*$" /proc/self/status'
+    check "sandbox can write extracted files to /out" "${sb[@]}" sh -c 'echo x > /out/extracted'
+    check "sandbox /out file owned by host user" test -O "$out/extracted"
+    check "sandbox single-file target" \
+        env RUNTIME="$RUNTIME" "$PWD/bin/dsandbox" "$in/sample.txt" sh -c 'file /input/sample.txt | grep -q text'
+}
+
+t_media() {
+    local dir; dir=$(mktemp -d "$TMP/media.XXXXXX")
+    check "media ffmpeg encodes + ffprobe reads" env -C "$dir" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img media)" sh -c \
+        'ffmpeg -loglevel error -f lavfi -i testsrc=duration=1:size=320x240:rate=10 -pix_fmt yuv420p out.mp4 \
+         && ffprobe -v error -show_entries stream=codec_name -of csv=p=0 out.mp4 | grep -q h264'
+    check "media imagemagick png->webp/jpeg + exiftool" env -C "$dir" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img media)" sh -c \
+        'magick -size 64x64 xc:red a.png && magick a.png a.webp && magick a.png a.jpg \
+         && exiftool -s3 -FileType a.webp | grep -q WEBP && mediainfo out.mp4 | grep -q AVC'
+}
+
+t_docs() {
+    local dir; dir=$(mktemp -d "$TMP/docs.XXXXXX")
+    printf '# 見出し\n\n日本語の本文です。`code` と **強調**。\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' > "$dir/doc.md"
+    check "docs md2pdf renders Japanese with Noto CJK" env -C "$dir" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img docs)" sh -c \
+        'md2pdf doc.md && pdffonts doc.pdf | grep -q NotoSerifCJK && pdftotext doc.pdf - | grep -q 日本語の本文'
+    check "docs pandoc md->docx" env -C "$dir" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img docs)" pandoc doc.md -o doc.docx
+}
+
+t_docs-full() {
+    local dir; dir=$(mktemp -d "$TMP/docs-full.XXXXXX")
+    printf 'graph LR\n  A[開始] --> B[終了]\n' > "$dir/a.mmd"
+    check "docs-full mmdc renders mermaid to svg" env -C "$dir" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img docs full)" sh -c \
+        'mmdc -i a.mmd -o a.svg && grep -q "<svg" a.svg'
+}
+
+_toxiproxy() {
+    local echo_c="smoke-toxi-echo-$$" c="smoke-toxi-$$"
+    rt run -d --name "$echo_c" --network "$NET" --network-alias upstream "$(img http-echo)" >/dev/null
+    rt run -d --name "$c" --network "$NET" "$(img toxiproxy)" >/dev/null
+    local cli=(rt exec "$c" toxiproxy-cli)
+    check "toxiproxy api up" wait_for "${cli[@]}" list
+    check "toxiproxy create proxy" "${cli[@]}" create -l 0.0.0.0:9000 -u upstream:8080 echo
+    check "toxiproxy passes traffic" wait_for rt exec "$c" wget -qO- http://127.0.0.1:9000/healthz
+    "${cli[@]}" toxic add -t latency -a latency=1500 echo >/dev/null 2>&1
+    check "toxiproxy latency toxic delays responses" rt exec "$c" sh -c \
+        's=$(date +%s); wget -qO- http://127.0.0.1:9000/healthz >/dev/null; [ $(( $(date +%s) - s )) -ge 1 ]'
+    check "toxiproxy stops quickly" stops_fast "$c"
+    cleanup "$c" "$echo_c"
+}
+t_toxiproxy() { build http-echo && with_net _toxiproxy; }
+
+_https-proxy() {
+    local echo_c="smoke-https-echo-$$" c="smoke-https-$$"
+    rt run -d --name "$echo_c" --network "$NET" --network-alias upstream "$(img http-echo)" >/dev/null
+    rt run -d --name "$c" --network "$NET" --network-alias app.test \
+        -e SITE_ADDRESS=app.test -e UPSTREAM=http://upstream:8080 "$(img https-proxy)" >/dev/null
+    local ca; ca=$(mktemp -d "$TMP/https.XXXXXX")
+    check "https-proxy issues local CA" wait_for rt cp "$c:/data/caddy/pki/authorities/local/root.crt" "$ca/root.crt"
+    chmod a+r "$ca/root.crt" 2>/dev/null || true
+    check "https-proxy serves HTTPS trusted by its CA, forwards proto" wait_for \
+        rt run --rm --network "$NET" -v "$PWD/$ca:/ca:ro" --security-opt label=disable "$(img nettools)" \
+        sh -c 'curl -fsS --cacert /ca/root.crt https://app.test:8443/x | grep -q "\"X-Forwarded-Proto\": \"https\""'
+    check "https-proxy redirects HTTP to HTTPS" \
+        rt run --rm --network "$NET" "$(img nettools)" \
+        sh -c 'curl -s -o /dev/null -w "%{http_code} %{redirect_url}" http://app.test:8080/ | grep -q "^308 https://app.test"'
+    check "https-proxy runs as non-root" bash -c "[ \"\$($RUNTIME exec $c id -u)\" != 0 ]"
+    check "https-proxy stops quickly" stops_fast "$c"
+    cleanup "$c" "$echo_c"
+}
+t_https-proxy() { build http-echo && build nettools && with_net _https-proxy; }
+
 mapfile -t all < <(find . -mindepth 2 -maxdepth 2 -name Dockerfile -printf '%h\n' | sed 's|^\./||' | sort)
+# Extra stages tested by default; heavy ones (docs-full, builder-full, ...)
+# can be given explicitly: ./tests/smoke.sh docs-full
+all+=(builder-win)
 targets=("${@:-${all[@]}}")
 
 for name in "${targets[@]}"; do
     echo "== $name"
-    if ! build "$name"; then ng "$name build"; continue; fi
-    if declare -F "t_$name" >/dev/null; then
-        "t_$name"
-    else
-        ng "$name has no smoke test"
-    fi
+    if ! declare -F "t_$name" >/dev/null; then ng "$name has no smoke test"; continue; fi
+    if ! build "$name"; then ng "$name build (see $TMP/build-$name.log)"; continue; fi
+    "t_$name"
 done
 
-echo
-echo "passed: $pass, failed: $fail"
-if (( fail > 0 )); then
-    printf '  - %s\n' "${failed[@]}" >&2
-    exit 1
-fi
+summary

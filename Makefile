@@ -1,11 +1,14 @@
 # Build helper for the images in this repository.
 #
 #   make                  list images
-#   make build            build every image
+#   make build            build every image (default targets)
 #   make <image>          build one image (e.g. make nettools)
-#   make builder-full     build a builder target (base|go|rust|node|full)
+#   make <image>-<target> build a stage of a multi-target image
+#                         (e.g. make builder-rust, make docs-full)
 #   make test             build + run smoke tests
+#   make test-compose     start each compose stack and check it
 #   make lint             hadolint + shellcheck (via containers)
+#   make scan             run secscan on this repository
 
 RUNTIME ?= $(shell command -v docker >/dev/null 2>&1 && echo docker || echo podman)
 PREFIX  ?= local
@@ -15,31 +18,50 @@ GID     ?= $(shell id -g)
 BUILD_FLAGS ?=
 
 # Every top-level directory containing a Dockerfile is an image.
-IMAGES  := $(sort $(patsubst %/Dockerfile,%,$(wildcard */Dockerfile)))
-BUILDER_TARGETS := base go rust node full
+IMAGES := $(sort $(patsubst %/Dockerfile,%,$(wildcard */Dockerfile)))
 
-.PHONY: help build test lint $(IMAGES) $(addprefix builder-,$(BUILDER_TARGETS))
+# Multi-target images: the first target is the default (tag $(TAG)),
+# the others are tagged with the target name.
+TARGETS_builder := base go rust node full win
+TARGETS_docs    := base full
+MULTI           := builder docs
+MULTI_RULES     := $(foreach i,$(MULTI),$(addprefix $(i)-,$(TARGETS_$(i))))
+
+# Images that take the host UID/GID as build args.
+UID_IMAGES := builder
+
+SHELL_SCRIPTS := $(sort $(wildcard bin/* tests/*.sh */*.sh))
+
+.PHONY: help build test test-compose lint scan $(IMAGES) $(MULTI_RULES)
 
 help:
 	@echo "images: $(IMAGES)"
-	@echo "builder targets: $(addprefix builder-,$(BUILDER_TARGETS))"
-	@echo "usage: make <image> | make build | make test | make lint"
+	@echo "multi-target: $(MULTI_RULES)"
+	@echo "usage: make <image> | make build | make test | make test-compose | make lint"
 
 build: $(IMAGES)
 
-$(filter-out builder,$(IMAGES)):
+$(filter-out $(MULTI),$(IMAGES)):
 	$(RUNTIME) build $(BUILD_FLAGS) -t $(PREFIX)/$@:$(TAG) $@
 
-builder: builder-base
+# `make builder` == `make builder-base`, etc.
+$(MULTI): %: %-base
 
-$(addprefix builder-,$(BUILDER_TARGETS)):
+image_of  = $(firstword $(subst -, ,$1))
+target_of = $(patsubst $(call image_of,$1)-%,%,$1)
+
+$(MULTI_RULES):
 	$(RUNTIME) build $(BUILD_FLAGS) \
-	  --build-arg UID=$(UID) --build-arg GID=$(GID) \
-	  --target $(@:builder-%=%) \
-	  -t $(PREFIX)/builder:$(if $(filter base,$(@:builder-%=%)),$(TAG),$(@:builder-%=%)) builder
+	  $(if $(filter $(call image_of,$@),$(UID_IMAGES)),--build-arg UID=$(UID) --build-arg GID=$(GID)) \
+	  --target $(call target_of,$@) \
+	  -t $(PREFIX)/$(call image_of,$@):$(if $(filter base,$(call target_of,$@)),$(TAG),$(call target_of,$@)) \
+	  $(call image_of,$@)
 
 test:
 	RUNTIME=$(RUNTIME) PREFIX=$(PREFIX) TAG=$(TAG) ./tests/smoke.sh
+
+test-compose:
+	./tests/compose.sh
 
 lint:
 	@for f in $(addsuffix /Dockerfile,$(IMAGES)); do \
@@ -47,5 +69,13 @@ lint:
 	  $(RUNTIME) run --rm -i -v "$(CURDIR)/.hadolint.yaml:/.config/hadolint.yaml:ro" \
 	    docker.io/hadolint/hadolint:latest hadolint - < $$f || exit 1; \
 	done
-	$(RUNTIME) run --rm -v "$(CURDIR):/mnt:ro" -w /mnt docker.io/koalaman/shellcheck:stable \
-	  bin/drun tests/smoke.sh sshd/entrypoint.sh
+	$(RUNTIME) run --rm -v "$(CURDIR):/mnt:ro" -w /mnt docker.io/koalaman/shellcheck:stable -x \
+	  $(SHELL_SCRIPTS)
+
+# Tool images run as root by design (drun maps the host user at run time),
+# so the "missing USER" rules are excluded here; see also .trivyignore.
+SCAN_SEMGREP_EXCLUDE := dockerfile.security.missing-user.missing-user,dockerfile.security.missing-user-entrypoint.missing-user-entrypoint
+
+scan: secscan
+	DRUN_ARGS="-v secscan-cache:/cache -e SEMGREP_EXCLUDE_RULES=$(SCAN_SEMGREP_EXCLUDE)" \
+	  RUNTIME=$(RUNTIME) ./bin/drun $(PREFIX)/secscan:$(TAG)
