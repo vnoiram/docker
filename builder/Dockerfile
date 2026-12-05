@@ -6,6 +6,7 @@
 #   rust  base + Rust (rustup, stable)
 #   node  base + Node.js (+ corepack for pnpm/yarn)
 #   full  base + Go + Rust + Node.js
+#   win   base + MinGW-w64 cross compiler for Windows x86_64 (.exe)
 #
 # Builds run as a non-root user whose UID/GID match the host user
 # (pass --build-arg UID=$(id -u) --build-arg GID=$(id -g)).
@@ -116,6 +117,23 @@ ENV GOPATH=/cache/go \
     CARGO_HOME=/opt/cargo \
     npm_config_cache=/cache/npm \
     PATH=/usr/local/go/bin:/cache/go/bin:/opt/cargo/bin:${PATH}
+ARG USERNAME=builder
+USER ${USERNAME}
+
+# ---------------------------------------------------------------------------
+FROM base AS win
+USER root
+# The -posix variants provide std::thread / std::mutex support.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      binutils-mingw-w64-x86-64 g++-mingw-w64-x86-64-posix \
+      gcc-mingw-w64-x86-64-posix mingw-w64-tools \
+ && rm -rf /var/lib/apt/lists/*
+COPY toolchains/mingw-w64-x86_64.cmake /opt/toolchains/mingw-w64-x86_64.cmake
+# CMake >= 3.21 picks the toolchain up from the environment.
+ENV CMAKE_TOOLCHAIN_FILE=/opt/toolchains/mingw-w64-x86_64.cmake \
+    CC=x86_64-w64-mingw32-gcc-posix \
+    CXX=x86_64-w64-mingw32-g++-posix
 ARG USERNAME=builder
 USER ${USERNAME}
 
