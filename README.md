@@ -32,6 +32,8 @@
 
 ## 使い方
 
+> ポート公開の例はすべて `127.0.0.1` にバインドしています。LAN に公開する場合は内容を理解したうえで変更してください。
+
 ```sh
 make              # 一覧表示
 make build        # 全イメージをビルド
@@ -51,7 +53,7 @@ make scan         # このリポジトリ自体を secscan で検査
 export PATH="$PWD/bin:$PATH"
 drun toolbox rg TODO                      # $PWD を /work にマウントして実行
 drun builder bash -c 'cmake -B build && cmake --build build'
-DRUN_ARGS="-p 8080:8080" drun http-echo
+DRUN_ARGS="-p 127.0.0.1:8080:8080" drun http-echo
 ```
 
 - 作成されるファイルはホストユーザー所有になります（podman: `--userns=keep-id` / docker: `--user UID:GID`）。
@@ -101,8 +103,8 @@ docker run --rm -it --net host --cap-add NET_ADMIN --cap-add NET_RAW local/netto
 ### http-serve / http-echo
 
 ```sh
-docker run --rm -p 8080:8080 -v "$PWD":/srv:ro local/http-serve
-docker run --rm -p 8080:8080 local/http-echo
+docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD":/srv:ro local/http-serve
+docker run --rm -p 127.0.0.1:8080:8080 local/http-echo
 curl -H 'X-Test: 1' 'localhost:8080/foo?bar=1'   # リクエスト内容が JSON で返る
 curl -i localhost:8080/status/503                # 任意のステータスを返す
 ```
@@ -110,7 +112,7 @@ curl -i localhost:8080/status/503                # 任意のステータスを�
 ### sshd
 
 ```sh
-docker run -d --name sshd -p 2222:22 -e AUTHORIZED_KEYS="$(cat ~/.ssh/id_ed25519.pub)" local/sshd
+docker run -d --name sshd -p 127.0.0.1:2222:22 -e AUTHORIZED_KEYS="$(cat ~/.ssh/id_ed25519.pub)" local/sshd
 ssh -p 2222 -o StrictHostKeyChecking=no user@localhost
 ```
 
@@ -166,7 +168,7 @@ make docs-full && drun local/docs:full mmdc -i flow.mmd -o flow.svg
 ### https-proxy
 
 ```sh
-docker run -d --name https-proxy -p 8443:8443 -p 8080:8080 \
+docker run -d --name https-proxy -p 127.0.0.1:8443:8443 -p 127.0.0.1:8080:8080 \
   -e UPSTREAM=http://host.containers.internal:3000 local/https-proxy   # docker は host.docker.internal
 docker cp https-proxy:/data/caddy/pki/authorities/local/root.crt .     # これを信頼ストアへ
 curl --cacert root.crt https://localhost:8443/
@@ -178,13 +180,14 @@ curl --cacert root.crt https://localhost:8443/
 ### toxiproxy
 
 ```sh
-docker run -d --name toxi -p 8474:8474 -p 15432:15432 local/toxiproxy
+docker run -d --name toxi -p 127.0.0.1:8474:8474 -p 127.0.0.1:15432:15432 local/toxiproxy
 docker exec toxi toxiproxy-cli create -l 0.0.0.0:15432 -u host.containers.internal:5432 pg
 docker exec toxi toxiproxy-cli toxic add -t latency -a latency=300 -a jitter=100 pg
 docker exec toxi toxiproxy-cli toggle pg                                # 切断/復帰
 ```
 
 起動時に読み込む設定は `/config/toxiproxy.json` をマウントして差し替えられます。
+API（8474）は任意の宛先へのプロキシを作れるため、`127.0.0.1` 以外に公開しないでください。
 
 ### compose/devstack
 
