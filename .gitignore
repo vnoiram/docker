@@ -1,0 +1,16 @@
+# AI-facing notes (not tracked)
+ai-design/
+
+# Local env / secrets
+.env
+*.local
+compose/**/.env
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Test artifacts
+tests/.tmp/
