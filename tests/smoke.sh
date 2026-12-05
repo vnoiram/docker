@@ -74,6 +74,11 @@ CMAKE
         bash -c "[ \"\$($RUNTIME run --rm $(img builder) id -u)\" != 0 ]"
 }
 
+t_drun_never_pulls() {
+    check "drun never pulls an unbuilt local/<name> image" bash -c \
+        "out=\$(RUNTIME=$RUNTIME timeout 60 '$PWD/bin/drun' smoke-not-built-$$ true 2>&1); rc=\$?; [ \$rc -ne 0 ] && ! grep -qiE 'trying to pull|pulling from' <<<\"\$out\""
+}
+
 t_toolbox_drun_home() {
     local dir; dir=$(mktemp -d "$TMP/drun.XXXXXX")
     check "drun keeps dotfiles out of \$PWD" bash -c \
@@ -89,6 +94,7 @@ t_toolbox() {
     check "toolbox has rg/fd/jq/yq/fzf/bat" \
         rt run --rm "$(img toolbox)" sh -c 'rg --version && fd --version && jq --version && yq --version && fzf --version && bat --version'
     t_toolbox_drun_home
+    t_drun_never_pulls
 }
 
 t_dbclients() {
@@ -171,7 +177,7 @@ t_secscan() {
     clean=$(mktemp -d "$TMP/secscan-clean.XXXXXX")
     dirty=$(mktemp -d "$TMP/secscan-dirty.XXXXXX")
     printf '#!/bin/sh\necho "hello"\n' > "$clean/ok.sh"
-    printf 'FROM alpine:3.25\nCMD ["true"]\n' > "$clean/Dockerfile"
+    printf 'FROM alpine:3.25\nUSER nobody\nCMD ["true"]\n' > "$clean/Dockerfile"
     # Built at runtime so this repository itself never contains a token-like string.
     printf 'token = "ghp_%s"\n' "$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 36)" > "$dirty/config.py"
     printf '#!/bin/sh\nrm -rf $1/tmp\n' > "$dirty/bad.sh"
@@ -181,12 +187,17 @@ t_secscan() {
     check "secscan --help" "${run[@]}" --help
     check "secscan passes a clean dir (offline)" \
         env -C "$clean" "${run[@]}" --offline --skip trivy
+    # Exit status 1 means "findings"; anything else (125/127, ...) is a broken run.
     check "secscan gitleaks finds a token in git history" \
-        bash -c "! env -C '$dirty' ${run[*]} --only gitleaks"
+        bash -c "env -C '$dirty' ${run[*]} --only gitleaks; [ \$? -eq 1 ]"
     check "secscan shellcheck flags a bad script" \
-        bash -c "! env -C '$dirty' ${run[*]} --only shellcheck"
+        bash -c "env -C '$dirty' ${run[*]} --only shellcheck; [ \$? -eq 1 ]"
     check "secscan rejects unknown scanner" \
         bash -c "env -C '$clean' ${run[*]} --only nope; [ \$? -eq 2 ]"
+    check "secscan --only without a value exits 2 (no hang)" \
+        bash -c "env -C '$clean' timeout 60 ${run[*]} --only; [ \$? -eq 2 ]"
+    check "secscan --offline trivy works without a cached DB" \
+        env -C "$clean" "${run[@]}" --offline --only trivy
     check "secscan bundles trivy/semgrep/hadolint" \
         rt run --rm --entrypoint sh "$(img secscan)" -c 'trivy --version && semgrep --version && hadolint --version && gitleaks version'
 }
@@ -229,6 +240,9 @@ t_docs() {
     printf '# 見出し\n\n日本語の本文です。`code` と **強調**。\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' > "$dir/doc.md"
     check "docs md2pdf renders Japanese with Noto CJK" env -C "$dir" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img docs)" sh -c \
         'md2pdf doc.md && pdffonts doc.pdf | grep -q NotoSerifCJK && pdftotext doc.pdf - | grep -q 日本語の本文'
+    mkdir -p "$dir/v1.2" && cp "$dir/doc.md" "$dir/v1.2/notes"
+    check "docs md2pdf keeps output next to an extension-less input" env -C "$dir" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img docs)" sh -c \
+        'md2pdf v1.2/notes && test -s v1.2/notes.pdf && test ! -e v1.pdf'
     check "docs pandoc md->docx" env -C "$dir" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img docs)" pandoc doc.md -o doc.docx
 }
 

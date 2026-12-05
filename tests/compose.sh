@@ -79,13 +79,15 @@ c_registry() {
 
 c_s3() {
     check "s3 up" dc up -d --wait
-    local s3=(curl -fsS -m 10 --aws-sigv4 "aws:amz:us-east-1:s3" --user "devaccesskey:devsecretkey-change-me")
+    # Development-only credentials from compose/s3/s3.json.
+    local key=devaccesskey secret=devsecretkey-change-me
+    local s3=(curl -fsS -m 10 --aws-sigv4 "aws:amz:us-east-1:s3" --user "$key:$secret")
     local base="http://127.0.0.1:$S3_PORT"
     check "s3 create bucket" wait_for -t 60 "${s3[@]}" -X PUT "$base/smoke-bucket"
     check "s3 put object" bash -c "echo hello-s3 | $(printf '%q ' "${s3[@]}") -X PUT --data-binary @- $base/smoke-bucket/hello.txt"
     check "s3 get object" bash -c "$(printf '%q ' "${s3[@]}") $base/smoke-bucket/hello.txt | grep -qx hello-s3"
     check "s3 rejects bad credentials" bash -c \
-        "! curl -fsS -m 10 --aws-sigv4 aws:amz:us-east-1:s3 --user devaccesskey:wrong $base/smoke-bucket/hello.txt"
+        "! curl -fsS -m 10 --aws-sigv4 aws:amz:us-east-1:s3 --user '$key:not-$secret' $base/smoke-bucket/hello.txt" # gitleaks:allow (dummy value)
 }
 
 mapfile -t all < <(find compose -mindepth 2 -maxdepth 2 -name compose.yaml -printf '%h\n' | sed 's|^compose/||' | sort)

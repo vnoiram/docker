@@ -1,0 +1,2 @@
+# Dummy credential in an S3 smoke test (development-only value, not a secret).
+6fb8feb487b8249267caa7b45935917e69a4378b:tests/compose.sh:curl-auth-user:88
