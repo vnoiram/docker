@@ -13,7 +13,12 @@ in=$1
 shift
 case ${1:-} in
     *.pdf) out=$1; shift ;;
-    *) out=${in%.*}.pdf ;;
+    *)
+        # Strip the extension of the file name only, not of a dotted directory.
+        case ${in##*/} in
+            *.*) out=${in%.*}.pdf ;;
+            *) out=$in.pdf ;;
+        esac ;;
 esac
 
 exec pandoc "$in" -o "$out" \

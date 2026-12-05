@@ -16,7 +16,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      fonts-noto-cjk fonts-noto-cjk-extra graphviz lmodern make pandoc poppler-utils \
+      fonts-noto-cjk graphviz lmodern make pandoc poppler-utils \
       texlive-lang-japanese texlive-latex-extra texlive-latex-recommended \
       texlive-luatex \
  && rm -rf /var/lib/apt/lists/*
