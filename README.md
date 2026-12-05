@@ -41,7 +41,7 @@ make nettools     # 個別ビルド
 make builder-rust # 複数ターゲットを持つイメージのステージ指定
 make test         # ビルド + スモークテスト（重いステージは ./tests/smoke.sh docs-full のように個別指定）
 make test-compose # compose スタックを起動して疎通確認（別プロジェクト名・別ポートで実行）
-make lint         # hadolint + shellcheck（コンテナで実行）
+make lint         # hadolint + shellcheck（コンテナで実行。バージョンは HADOLINT_VERSION / SHELLCHECK_VERSION で固定）
 make scan         # このリポジトリ自体を secscan で検査
 make clean        # テストの作業ファイル（tests/.tmp）を削除
 ```
@@ -59,7 +59,8 @@ DRUN_ARGS="-p 127.0.0.1:8080:8080" drun http-echo
 ```
 
 - 作成されるファイルはホストユーザー所有になります（podman: `--userns=keep-id` / docker: `--user UID:GID`）。
-- `drun <name>` は `local/<name>:latest` に展開されます。
+- `drun <name>` は `local/<name>:latest` に展開されます（接頭辞は `DRUN_PREFIX` で変更可）。ローカルに無いイメージを pull することはありません。
+- `DRUN_ARGS` は空白でのみ分割されます（引用符は解釈せず、`*` などのグロブも展開しません）。空白を含む値は渡せません。
 
 ### alp-loop / deb-loop
 
@@ -144,6 +145,7 @@ dsandbox ./downloaded-repo rg -n 'curl|base64|eval'
 
 - ネットワークなし、ルート FS 読み取り専用、capability 全削除、no-new-privileges、pids / メモリ / CPU 制限、`/tmp` は noexec。
 - 書き込みできるのは `-o` で指定した `/out` のみ。
+- 既定の制限はメモリ 1g（`-m` で変更）、CPU 2（ホストの CPU 数が少なければその数）。別イメージは `-i` で指定。
 - 中身: file, strings/objdump/readelf, xxd, 7zip, unzip, cabextract, yara, exiftool, python3, ripgrep, jq
 - コンテナ隔離はカーネルを共有します。マルウェア本体の実行解析には VM を使ってください。
 
