@@ -1,9 +1,10 @@
-# Static file server for the directory mounted at /srv.
+# Static file server (with directory listing) for the directory mounted at /srv.
 #   docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD":/srv:ro local/http-serve
-FROM alpine:3.25
+# Dotfiles and dot-directories (.env, .git/, ...) are never served.
+FROM docker.io/library/caddy:2.11-alpine
 
-RUN apk add --no-cache darkhttpd
+COPY Caddyfile /etc/caddy/Caddyfile
 
+RUN chown -R nobody:nobody /data /config
 USER nobody
 EXPOSE 8080
-ENTRYPOINT ["darkhttpd", "/srv", "--port", "8080"]
