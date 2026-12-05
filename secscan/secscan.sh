@@ -20,6 +20,7 @@
 #   SEMGREP_CONFIG         semgrep ruleset (default: p/default)
 #   SEMGREP_EXCLUDE_RULES  comma-separated semgrep rule ids to ignore
 #   TRIVY_SEVERITY         severities that fail the run (default: HIGH,CRITICAL)
+#   HADOLINT_FAILURE_THRESHOLD  hadolint level that fails the run (default: warning)
 #
 # In a git work tree, paths ignored by .gitignore are not scanned (gitleaks
 # scans the history). Per-repo suppressions use each tool's native files:
@@ -41,9 +42,14 @@ usage() { sed -n '2,/^# run_\*/{/^# run_\*/d;s/^# \{0,1\}//;p}' "$0"; }
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --only) only=${2:-}; shift 2 ;;
+        --only|--skip)
+            if [[ $# -lt 2 || -z $2 || $2 == -* ]]; then
+                echo "secscan: $1 needs a comma-separated list of scanners" >&2
+                exit 2
+            fi
+            [[ $1 == --only ]] && only=$2 || skip=$2
+            shift 2 ;;
         --only=*) only=${1#*=}; shift ;;
-        --skip) skip=${2:-}; shift 2 ;;
         --skip=*) skip=${1#*=}; shift ;;
         --offline) offline=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -93,8 +99,15 @@ run_gitleaks() {
 }
 
 run_trivy() {
-    local extra=()
-    (( offline )) && extra+=(--skip-db-update --skip-check-update --offline-scan)
+    local extra=() scanners=vuln,secret,misconfig
+    if (( offline )); then
+        extra+=(--skip-db-update --skip-check-update --offline-scan)
+        # Without a cached vulnerability DB only the bundled checks can run.
+        if [[ ! -s ${TRIVY_CACHE_DIR:-$HOME/.cache/trivy}/db/trivy.db ]]; then
+            echo "no cached vulnerability DB; running secret/misconfig checks only"
+            scanners=secret,misconfig
+        fi
+    fi
     if in_git; then
         local p
         while IFS= read -r -d '' p; do
@@ -102,7 +115,7 @@ run_trivy() {
         done < <(git ls-files -z --others --ignored --exclude-standard --directory)
     fi
     trivy fs --quiet --exit-code 1 \
-        --scanners vuln,secret,misconfig \
+        --scanners "$scanners" \
         --severity "${TRIVY_SEVERITY:-HIGH,CRITICAL}" \
         "${extra[@]}" .
 }
@@ -126,7 +139,8 @@ run_hadolint() {
         esac
     done < <(list_files)
     if [[ ${#files[@]} -eq 0 ]]; then echo "no Dockerfiles"; return 0; fi
-    hadolint "${files[@]}"
+    # Info-level notes are shown but do not fail the run.
+    HADOLINT_FAILURE_THRESHOLD=${HADOLINT_FAILURE_THRESHOLD:-warning} hadolint "${files[@]}"
 }
 
 run_shellcheck() {
