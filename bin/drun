@@ -6,7 +6,8 @@
 # - $PWD is mounted at /work and used as the working directory.
 # - Files created inside are owned by the calling host user
 #   (podman: --userns=keep-id, docker: --user UID:GID).
-# - <image> without "/" or ":" is expanded to ${DRUN_PREFIX:-local}/<image>:latest.
+# - <image> without "/" or ":" is expanded to ${DRUN_PREFIX:-local}/<image>:latest
+#   and must already exist locally (it is never pulled).
 #
 # Environment:
 #   RUNTIME       docker or podman (auto-detected, docker preferred)
@@ -25,8 +26,11 @@ fi
 
 image=$1
 shift
+pull=()
 if [[ $image != */* && $image != *:* ]]; then
     image="${DRUN_PREFIX:-local}/${image}:latest"
+    # Never fall back to pulling e.g. docker.io/local/<name> from a registry.
+    pull=(--pull=never)
 fi
 
 runtime=${RUNTIME:-}
@@ -42,7 +46,7 @@ if [[ -z $runtime ]]; then
     fi
 fi
 
-args=(run --rm -v "$PWD:/work" -w /work)
+args=(run --rm "${pull[@]}" -v "$PWD:/work" -w /work)
 [[ -t 0 && -t 1 ]] && args+=(-it)
 
 if [[ $("$runtime" --version 2>/dev/null) == *[Pp]odman* ]]; then

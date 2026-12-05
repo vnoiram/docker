@@ -11,7 +11,7 @@
 #
 # Options:
 #   -o DIR      mount DIR writable at /out (to extract files to)
-#   -i IMAGE    image to use (default: local/sandbox:latest)
+#   -i IMAGE    image to use (default: local/sandbox:latest; must exist locally)
 #   -m SIZE     memory limit (default: 1g)
 #   -h          show this help
 #
@@ -57,6 +57,7 @@ fi
 
 # shellcheck disable=SC2054  # commas belong to the --tmpfs option value
 args=(run --rm
+    --pull=never
     --network none
     --read-only
     --cap-drop ALL
