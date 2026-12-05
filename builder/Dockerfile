@@ -34,16 +34,21 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # Reuse an existing group/user with the requested IDs if the base image has one.
+# A host UID/GID of 0 (building as root) falls back to 1000: root inside the
+# container already has access to everything, and root must not be replaced.
 RUN set -eux; \
-    if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" "${USERNAME}"; fi; \
-    if getent passwd "${UID}" >/dev/null; then \
-        userdel -r "$(getent passwd "${UID}" | cut -d: -f1)"; \
+    uid="${UID}"; gid="${GID}"; \
+    if [ "${uid}" = 0 ]; then uid=1000; fi; \
+    if [ "${gid}" = 0 ]; then gid=1000; fi; \
+    if ! getent group "${gid}" >/dev/null; then groupadd -g "${gid}" "${USERNAME}"; fi; \
+    if getent passwd "${uid}" >/dev/null; then \
+        userdel -r "$(getent passwd "${uid}" | cut -d: -f1)"; \
     fi; \
-    useradd -l -m -u "${UID}" -g "${GID}" -s /bin/bash "${USERNAME}"; \
+    useradd -l -m -u "${uid}" -g "${gid}" -s /bin/bash "${USERNAME}"; \
     echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/builder; \
     chmod 0440 /etc/sudoers.d/builder; \
     mkdir -p /work /cache/ccache; \
-    chown -R "${UID}:${GID}" /work /cache
+    chown -R "${uid}:${gid}" /work /cache
 
 WORKDIR /work
 ENTRYPOINT ["/usr/bin/tini", "--"]
