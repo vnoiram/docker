@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Run a tool image against the current directory.
+#
+#   drun <image> [command...]
+#
+# - $PWD is mounted at /work and used as the working directory.
+# - Files created inside are owned by the calling host user
+#   (podman: --userns=keep-id, docker: --user UID:GID).
+# - <image> without "/" or ":" is expanded to ${DRUN_PREFIX:-local}/<image>:latest.
+#
+# Environment:
+#   RUNTIME       docker or podman (auto-detected)
+#   DRUN_PREFIX   image prefix (default: local)
+#   DRUN_ARGS     extra arguments for `run` (e.g. "-p 8080:8080 --net host")
+set -euo pipefail
+
+usage() {
+    sed -n '2,15s/^# \{0,1\}//p' "$0"
+}
+
+if [[ $# -lt 1 || $1 == -h || $1 == --help ]]; then
+    usage
+    [[ $# -ge 1 ]] && exit 0 || exit 2
+fi
+
+image=$1
+shift
+if [[ $image != */* && $image != *:* ]]; then
+    image="${DRUN_PREFIX:-local}/${image}:latest"
+fi
+
+runtime=${RUNTIME:-}
+if [[ -z $runtime ]]; then
+    if command -v podman >/dev/null 2>&1; then
+        runtime=podman
+    elif command -v docker >/dev/null 2>&1; then
+        runtime=docker
+    else
+        echo "drun: neither podman nor docker found" >&2
+        exit 127
+    fi
+fi
+
+args=(run --rm -v "$PWD:/work" -w /work)
+[[ -t 0 && -t 1 ]] && args+=(-it)
+
+if [[ $("$runtime" --version 2>/dev/null) == *[Pp]odman* ]]; then
+    args+=(--userns=keep-id --security-opt label=disable)
+else
+    args+=(--user "$(id -u):$(id -g)")
+fi
+
+if [[ -n ${DRUN_ARGS:-} ]]; then
+    # Intentional word splitting of user-supplied extra options.
+    # shellcheck disable=SC2206
+    args+=(${DRUN_ARGS})
+fi
+
+exec "$runtime" "${args[@]}" "$image" "$@"

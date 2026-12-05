@@ -1,0 +1,11 @@
+failure-threshold: warning
+ignored:
+  # Tool images intentionally track the distro's current package versions.
+  - DL3008  # apt-get install without pinned versions
+  - DL3018  # apk add without pinned versions
+  # builder: USERNAME/UID/GID args are not secrets.
+  - DL3064
+  - DL3066  # USER by name is fine; UID is aligned at build time
+  # builder: later stages inherit `SHELL [bash -o pipefail]` from the base stage.
+  - DL4006
+  - DL3016  # corepack version is a build-arg (COREPACK_VERSION)
