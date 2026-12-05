@@ -24,7 +24,7 @@ jobs:
         env:
           RUNTIME: docker
       - if: failure()
-        run: tail -n 50 tests/.tmp/build-*.log
+        run: tail -n 50 tests/.tmp/logs/*.log
 
   compose:
     runs-on: ubuntu-latest

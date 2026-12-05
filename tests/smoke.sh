@@ -15,6 +15,16 @@ cname() { echo "smoke-$1-$$"; }
 
 cleanup() { rt rm -f "$@" >/dev/null 2>&1 || true; }
 
+# On any exit (including an aborted run) remove this run's containers/network.
+cleanup_run() {
+    local ids=()
+    mapfile -t ids < <(rt ps -aq --filter "name=^smoke-.*-$$\$" 2>/dev/null)
+    (( ${#ids[@]} )) && rt rm -f "${ids[@]}" >/dev/null 2>&1
+    rt network rm -f "smoke-net-$$" >/dev/null 2>&1 || true
+    cleanup_tmp
+}
+trap cleanup_run EXIT
+
 # Stop must finish well before the runtime's 10s SIGKILL fallback.
 stops_fast() {
     local start end
@@ -26,7 +36,7 @@ stops_fast() {
 
 build() {
     [[ ${SKIP_BUILD:-0} == 1 ]] && return 0
-    make --no-print-directory "$1" RUNTIME="$RUNTIME" PREFIX="$PREFIX" TAG="$TAG" >"$TMP/build-$1.log" 2>&1
+    make --no-print-directory "$1" RUNTIME="$RUNTIME" PREFIX="$PREFIX" TAG="$TAG" >"$LOGS/build-$1.log" 2>&1
 }
 
 # Run a command in a throwaway user network; the network name is passed as $NET.
@@ -70,6 +80,10 @@ CMAKE
     check "builder cmake+ninja build via drun" \
         env -C "$src" RUNTIME="$RUNTIME" "$PWD/bin/drun" "$(img builder)" \
         bash -c 'cmake -S . -B build -G Ninja && cmake --build build && ./build/hello | grep -q "hello from builder"'
+    check "builder builds when the host user is root (UID/GID 0 -> 1000)" bash -c \
+        "make --no-print-directory builder-base RUNTIME=$RUNTIME PREFIX=smoke-uid0-$$ UID=0 GID=0 >'$LOGS/build-builder-uid0.log' 2>&1 \
+         && [ \"\$($RUNTIME run --rm smoke-uid0-$$/builder:$TAG id -u)\" = 1000 ]"
+    rt rmi "smoke-uid0-$$/builder:$TAG" >/dev/null 2>&1 || true
     check "builder runs as non-root" \
         bash -c "[ \"\$($RUNTIME run --rm $(img builder) id -u)\" != 0 ]"
 }
@@ -77,6 +91,13 @@ CMAKE
 t_drun_never_pulls() {
     check "drun never pulls an unbuilt local/<name> image" bash -c \
         "out=\$(RUNTIME=$RUNTIME timeout 60 '$PWD/bin/drun' smoke-not-built-$$ true 2>&1); rc=\$?; [ \$rc -ne 0 ] && ! grep -qiE 'trying to pull|pulling from' <<<\"\$out\""
+}
+
+t_drun_args_no_glob() {
+    local dir; dir=$(mktemp -d "$TMP/drunargs.XXXXXX")
+    touch "$dir/X=globbed"
+    check "drun does not glob-expand DRUN_ARGS" bash -c \
+        "cd '$dir' && [ \"\$(DRUN_ARGS='-e X=*' RUNTIME=$RUNTIME '$PWD/bin/drun' $(img toolbox) printenv X)\" = '*' ]"
 }
 
 t_toolbox_drun_home() {
@@ -95,6 +116,7 @@ t_toolbox() {
         rt run --rm "$(img toolbox)" sh -c 'rg --version && fd --version && jq --version && yq --version && fzf --version && bat --version'
     t_toolbox_drun_home
     t_drun_never_pulls
+    t_drun_args_no_glob
 }
 
 t_dbclients() {
@@ -107,9 +129,21 @@ t_http-serve() {
     local root="$TMP/www"
     mkdir -p "$root"
     echo "smoke-ok" > "$root/index.html"
+    mkdir -p "$root/.git" "$root/sub"
+    echo DOTSECRET > "$root/.env"
+    echo DOTSECRET > "$root/.git/config"
+    echo DOTSECRET > "$root/sub/.env"
+    echo visible > "$root/sub/visible.txt"
     chmod -R a+rX "$root"
     rt run -d --name "$c" -v "$PWD/$root:/srv:ro" --security-opt label=disable "$(img http-serve)" >/dev/null
     check "http-serve serves /srv" wait_for rt exec "$c" sh -c 'wget -qO- http://127.0.0.1:8080/ | grep -q smoke-ok'
+    check "http-serve hides dotfiles (incl. encoded / nested paths)" rt exec "$c" sh -c '
+        for p in /.env /.git/config /%2eenv /%2Egit/config /sub/.env /sub/%2eenv /sub//.env; do
+            wget -qO- "http://127.0.0.1:8080$p" 2>/dev/null | grep -q DOTSECRET && { echo "leak: $p"; exit 1; }
+        done
+        wget -qO- http://127.0.0.1:8080/sub/ | grep -q visible.txt || exit 1
+        ! wget -qO- http://127.0.0.1:8080/sub/ | grep -q "\.env"'
+    check "http-serve runs as non-root" bash -c "[ \"\$($RUNTIME exec $c id -u)\" != 0 ]"
     check "http-serve stops quickly" stops_fast "$c"
     cleanup "$c"
 }
@@ -298,7 +332,7 @@ targets=("${@:-${all[@]}}")
 for name in "${targets[@]}"; do
     echo "== $name"
     if ! declare -F "t_$name" >/dev/null; then ng "$name has no smoke test"; continue; fi
-    if ! build "$name"; then ng "$name build (see $TMP/build-$name.log)"; continue; fi
+    if ! build "$name"; then ng "$name build (see $LOGS/build-$name.log)"; continue; fi
     "t_$name"
 done
 

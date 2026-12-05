@@ -4,8 +4,19 @@
 RUNTIME=${RUNTIME:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}
 PREFIX=${PREFIX:-local}
 TAG=${TAG:-latest}
-TMP=tests/.tmp
-mkdir -p "$TMP"
+# Per-run scratch space, removed on exit unless KEEP_TMP=1.
+# Build logs go to $LOGS and are kept (CI prints them on failure).
+LOGS=tests/.tmp/logs
+mkdir -p "$LOGS"
+TMP=$(mktemp -d tests/.tmp/run.XXXXXX)
+cleanup_tmp() {
+    if [[ ${KEEP_TMP:-0} == 1 ]]; then
+        echo "kept scratch files in $TMP"
+    elif [[ $TMP == tests/.tmp/run.* ]]; then
+        rm -rf -- "$TMP" 2>/dev/null || echo "note: could not fully remove $TMP" >&2
+    fi
+}
+trap cleanup_tmp EXIT
 
 pass=0
 fail=0

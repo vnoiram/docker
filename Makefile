@@ -9,6 +9,7 @@
 #   make test-compose     start each compose stack and check it
 #   make lint             hadolint + shellcheck (via containers)
 #   make scan             run secscan on this repository
+#   make clean            remove test scratch files and logs
 
 RUNTIME ?= $(shell command -v docker >/dev/null 2>&1 && echo docker || echo podman)
 PREFIX  ?= local
@@ -16,6 +17,10 @@ TAG     ?= latest
 UID     ?= $(shell id -u)
 GID     ?= $(shell id -g)
 BUILD_FLAGS ?=
+
+# Pinned so a new linter release cannot break `make lint` unannounced.
+HADOLINT_VERSION   ?= v2.15.1
+SHELLCHECK_VERSION ?= v0.12.0
 
 # Every top-level directory containing a Dockerfile is an image.
 IMAGES := $(sort $(patsubst %/Dockerfile,%,$(wildcard */Dockerfile)))
@@ -32,7 +37,7 @@ UID_IMAGES := builder
 
 SHELL_SCRIPTS := $(sort $(wildcard bin/* tests/*.sh */*.sh))
 
-.PHONY: help build test test-compose lint scan $(IMAGES) $(MULTI_RULES)
+.PHONY: help build test test-compose lint scan clean $(IMAGES) $(MULTI_RULES)
 
 help:
 	@echo "images: $(IMAGES)"
@@ -67,9 +72,9 @@ lint:
 	@for f in $(addsuffix /Dockerfile,$(IMAGES)); do \
 	  echo "hadolint $$f"; \
 	  $(RUNTIME) run --rm -i -v "$(CURDIR)/.hadolint.yaml:/.config/hadolint.yaml:ro" \
-	    docker.io/hadolint/hadolint:latest hadolint - < $$f || exit 1; \
+	    docker.io/hadolint/hadolint:$(HADOLINT_VERSION) hadolint - < $$f || exit 1; \
 	done
-	$(RUNTIME) run --rm -v "$(CURDIR):/mnt:ro" -w /mnt docker.io/koalaman/shellcheck:stable -x \
+	$(RUNTIME) run --rm -v "$(CURDIR):/mnt:ro" -w /mnt docker.io/koalaman/shellcheck:$(SHELLCHECK_VERSION) -x \
 	  $(SHELL_SCRIPTS)
 
 # Tool images run as root by design (drun maps the host user at run time),
@@ -79,3 +84,6 @@ SCAN_SEMGREP_EXCLUDE := dockerfile.security.missing-user.missing-user,dockerfile
 scan: secscan
 	DRUN_ARGS="-v secscan-cache:/cache -e SEMGREP_EXCLUDE_RULES=$(SCAN_SEMGREP_EXCLUDE)" \
 	  RUNTIME=$(RUNTIME) ./bin/drun $(PREFIX)/secscan:$(TAG)
+
+clean:
+	rm -rf tests/.tmp
