@@ -13,7 +13,7 @@
 | `nettools` | alpine | ネットワーク調査（dig, tcpdump, tshark, nmap, mtr, iperf3, socat, curl ...） |
 | `toolbox` | alpine | 日常 CLI（ripgrep, fd, jq, yq, fzf, bat, git, shellcheck ...） |
 | `dbclients` | alpine | DB クライアント（psql, mariadb, redis-cli(valkey), sqlite3） |
-| `http-serve` | alpine | ディレクトリを静的配信（darkhttpd） |
+| `http-serve` | caddy | ディレクトリを静的配信（一覧表示あり、`.env` や `.git/` などドットファイルは配信しない） |
 | `http-echo` | python | 受け取ったリクエストを JSON で返す。リバースプロキシ・LB の検証用 |
 | `sshd` | alpine | 公開鍵認証のみの使い捨て SSH ターゲット（Ansible / rsync の検証用） |
 | `secscan` | alpine | push 前チェック（gitleaks, trivy, semgrep, hadolint, shellcheck）を一括実行 |
@@ -43,9 +43,11 @@ make test         # ビルド + スモークテスト（重いステージは ./
 make test-compose # compose スタックを起動して疎通確認（別プロジェクト名・別ポートで実行）
 make lint         # hadolint + shellcheck（コンテナで実行）
 make scan         # このリポジトリ自体を secscan で検査
+make clean        # テストの作業ファイル（tests/.tmp）を削除
 ```
 
 `docker` / `podman` は自動判別します（`make RUNTIME=podman ...` で明示可）。
+テストの作業ファイルは実行ごとに削除されます（調査用に残すなら `KEEP_TMP=1`）。ビルドログは `tests/.tmp/logs/` に残ります。
 
 ### bin/drun — カレントディレクトリでツールを実行
 
@@ -62,8 +64,8 @@ DRUN_ARGS="-p 127.0.0.1:8080:8080" drun http-echo
 ### alp-loop / deb-loop
 
 ```sh
-docker run -d --name sandbox local/alp-loop
-docker exec -it sandbox sh
+docker run -d --name debug local/alp-loop
+docker exec -it debug sh
 ```
 
 ### builder
@@ -77,7 +79,7 @@ docker exec -it sandbox sh
 | full | 全部入り | `make builder-full` | `local/builder:full` |
 | win | base + MinGW-w64（Windows x86_64 向けクロスコンパイル） | `make builder-win` | `local/builder:win` |
 
-- コンテナ内ユーザー `builder` の UID/GID はビルド時のホストユーザーに合わせます。
+- コンテナ内ユーザー `builder` の UID/GID はビルド時のホストユーザーに合わせます（root でビルドした場合は 1000）。
 - キャッシュは `/cache`（ccache, Go, npm）にまとまっているので、ボリュームを当てると再ビルドが速くなります。
 
 ```sh
