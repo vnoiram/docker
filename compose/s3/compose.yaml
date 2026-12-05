@@ -1,0 +1,23 @@
+# S3-compatible object storage for local tests (SeaweedFS, Apache-2.0).
+#   docker compose up -d
+#   aws --endpoint-url http://localhost:8333 s3 mb s3://test
+# Credentials are defined in s3.json (development-only values).
+name: s3
+
+services:
+  seaweedfs:
+    image: docker.io/chrislusf/seaweedfs:4.56
+    command:
+      - server
+      - -dir=/data
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/etc/seaweedfs/s3.json
+    volumes:
+      - ./s3.json:/etc/seaweedfs/s3.json:ro
+      - s3-data:/data
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${S3_PORT:-8333}:8333"
+
+volumes:
+  s3-data:

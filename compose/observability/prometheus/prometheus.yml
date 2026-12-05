@@ -1,0 +1,21 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]
+
+  # Example: an app running on the host and exposing /metrics on :8000.
+  # Reload after editing: curl -X POST localhost:9090/-/reload
+  # - job_name: my-app
+  #   static_configs:
+  #     - targets: ["host.docker.internal:8000"]
