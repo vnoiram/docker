@@ -1,0 +1,14 @@
+{
+	admin off
+	# Unprivileged ports; HTTP on 8080 redirects to HTTPS on 8443.
+	http_port 8080
+	https_port 8443
+	local_certs
+	skip_install_trust
+}
+
+# SITE_ADDRESS may list several names, e.g. "localhost, app.test".
+{$SITE_ADDRESS} {
+	tls internal
+	reverse_proxy {$UPSTREAM}
+}
