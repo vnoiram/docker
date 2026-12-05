@@ -1,0 +1,2 @@
+# Tool images run as root by design; bin/drun runs them as the host user.
+DS-0002
