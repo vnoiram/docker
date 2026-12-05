@@ -16,7 +16,19 @@
 | `http-serve` | alpine | ディレクトリを静的配信（darkhttpd） |
 | `http-echo` | python | 受け取ったリクエストを JSON で返す。リバースプロキシ・LB の検証用 |
 | `sshd` | alpine | 公開鍵認証のみの使い捨て SSH ターゲット（Ansible / rsync の検証用） |
-| `compose/devstack` | — | PostgreSQL / Valkey / Mailpit の開発用バックエンド一式 |
+| `secscan` | alpine | push 前チェック（gitleaks, trivy, semgrep, hadolint, shellcheck）を一括実行 |
+| `sandbox` | alpine | 信頼できないファイルの調査用（`bin/dsandbox` で隔離実行） |
+| `media` | alpine | ffmpeg, ImageMagick, exiftool, mediainfo, 画像最適化 |
+| `docs` | debian slim | pandoc + LuaLaTeX（日本語）で Markdown → PDF / docx。`full` で Mermaid も |
+| `https-proxy` | caddy | ローカル CA で HTTPS 化するリバースプロキシ |
+| `toxiproxy` | alpine | 遅延・切断・帯域制限を注入するプロキシ |
+
+| compose | 内容 |
+|---|---|
+| `compose/devstack` | PostgreSQL / Valkey / Mailpit |
+| `compose/observability` | Prometheus / Loki / Grafana（データソース設定済み） |
+| `compose/registry` | ローカル OCI レジストリ |
+| `compose/s3` | S3 互換ストレージ（SeaweedFS） |
 
 ## 使い方
 
@@ -24,8 +36,11 @@
 make              # 一覧表示
 make build        # 全イメージをビルド
 make nettools     # 個別ビルド
-make test         # ビルド + スモークテスト
+make builder-rust # 複数ターゲットを持つイメージのステージ指定
+make test         # ビルド + スモークテスト（重いステージは ./tests/smoke.sh docs-full のように個別指定）
+make test-compose # compose スタックを起動して疎通確認（別プロジェクト名・別ポートで実行）
 make lint         # hadolint + shellcheck（コンテナで実行）
+make scan         # このリポジトリ自体を secscan で検査
 ```
 
 `docker` / `podman` は自動判別します（`make RUNTIME=podman ...` で明示可）。
@@ -58,6 +73,7 @@ docker exec -it sandbox sh
 | rust | base + Rust (rustup) | `make builder-rust` | `local/builder:rust` |
 | node | base + Node.js LTS + corepack | `make builder-node` | `local/builder:node` |
 | full | 全部入り | `make builder-full` | `local/builder:full` |
+| win | base + MinGW-w64（Windows x86_64 向けクロスコンパイル） | `make builder-win` | `local/builder:win` |
 
 - コンテナ内ユーザー `builder` の UID/GID はビルド時のホストユーザーに合わせます。
 - キャッシュは `/cache`（ccache, Go, npm）にまとまっているので、ボリュームを当てると再ビルドが速くなります。
@@ -67,6 +83,11 @@ DRUN_ARGS="-v builder-cache:/cache" drun local/builder:full make
 ```
 
 - バージョンは build-arg で変更可能: `GO_VERSION`, `RUST_TOOLCHAIN`, `NODE_MAJOR`, `DEBIAN_TAG`
+- `win` は `CMAKE_TOOLCHAIN_FILE` 設定済みなので、普通に `cmake` するだけで静的リンクの `.exe` ができます（DLL 不要）。
+
+```sh
+drun local/builder:win bash -c 'cmake -B build -G Ninja && cmake --build build'   # -> build/*.exe
+```
 
 ### nettools
 
@@ -97,6 +118,74 @@ ssh -p 2222 -o StrictHostKeyChecking=no user@localhost
 - ホスト鍵はコンテナ起動ごとに生成され、イメージには含まれません。
 - python3 / rsync 入りなので Ansible のターゲットとしてそのまま使えます。
 
+### secscan
+
+```sh
+drun secscan                          # $PWD を全スキャナで検査（終了コード 1 = 指摘あり）
+drun secscan --only gitleaks,trivy    # 一部だけ
+drun secscan --offline                # ネットワーク不要なものだけ
+DRUN_ARGS="-v secscan-cache:/cache" drun secscan   # trivy DB 等をキャッシュ
+```
+
+- git 管理下では `.gitignore` 対象を除外し、gitleaks は履歴全体を検査します。
+- 抑制は各ツール標準のファイルで行います（`.gitleaksignore`, `.trivyignore`, `.semgrepignore`, `.hadolint.yaml`, `.shellcheckrc`）。semgrep のルール除外は `SEMGREP_EXCLUDE_RULES`。
+
+### sandbox / bin/dsandbox
+
+```sh
+dsandbox suspicious.zip                         # /input に読み取り専用で置いて bash
+dsandbox -o ./extracted suspicious.zip 7z x -o/out /input/suspicious.zip
+dsandbox ./downloaded-repo rg -n 'curl|base64|eval'
+```
+
+- ネットワークなし、ルート FS 読み取り専用、capability 全削除、no-new-privileges、pids / メモリ / CPU 制限、`/tmp` は noexec。
+- 書き込みできるのは `-o` で指定した `/out` のみ。
+- 中身: file, strings/objdump/readelf, xxd, 7zip, unzip, cabextract, yara, exiftool, python3, ripgrep, jq
+- コンテナ隔離はカーネルを共有します。マルウェア本体の実行解析には VM を使ってください。
+
+### media
+
+```sh
+drun media ffmpeg -ss 00:01:00 -to 00:01:30 -i in.mp4 -c copy clip.mp4   # 無劣化切り出し
+drun media ffmpeg -i in.mp4 -vf "crop=ih*9/16:ih,scale=1080:1920" -c:a copy short.mp4
+drun media magick mogrify -format webp -quality 85 *.png
+drun media exiftool -all= -overwrite_original *.jpg                     # メタデータ（位置情報等）削除
+```
+
+### docs
+
+```sh
+drun docs md2pdf README.md                         # -> README.pdf（Noto CJK, ltjsarticle）
+drun docs md2pdf spec.md out.pdf --toc
+drun docs pandoc spec.md -o spec.docx
+make docs-full && drun local/docs:full mmdc -i flow.mmd -o flow.svg
+```
+
+フォントは `MD2PDF_CJK_FONT` / `MD2PDF_CJK_SANS_FONT` で変更できます。
+
+### https-proxy
+
+```sh
+docker run -d --name https-proxy -p 8443:8443 -p 8080:8080 \
+  -e UPSTREAM=http://host.containers.internal:3000 local/https-proxy   # docker は host.docker.internal
+docker cp https-proxy:/data/caddy/pki/authorities/local/root.crt .     # これを信頼ストアへ
+curl --cacert root.crt https://localhost:8443/
+```
+
+- `SITE_ADDRESS`（既定 `localhost`、カンマ区切りで複数可）の証明書をローカル CA で発行します。
+- 再起動しても同じ CA を使うには `/data` にボリュームを当ててください。
+
+### toxiproxy
+
+```sh
+docker run -d --name toxi -p 8474:8474 -p 15432:15432 local/toxiproxy
+docker exec toxi toxiproxy-cli create -l 0.0.0.0:15432 -u host.containers.internal:5432 pg
+docker exec toxi toxiproxy-cli toxic add -t latency -a latency=300 -a jitter=100 pg
+docker exec toxi toxiproxy-cli toggle pg                                # 切断/復帰
+```
+
+起動時に読み込む設定は `/config/toxiproxy.json` をマウントして差し替えられます。
+
 ### compose/devstack
 
 ```sh
@@ -114,11 +203,48 @@ docker compose up -d postgres        # 一部だけ
 
 ポートは既定で `127.0.0.1` のみにバインドされます。
 
+### compose/observability
+
+```sh
+cd compose/observability && docker compose up -d
+```
+
+| サービス | 接続先 |
+|---|---|
+| Grafana | http://localhost:3000（ログイン不要。localhost 専用） |
+| Prometheus | http://localhost:9090（remote-write / OTLP 受信有効） |
+| Loki | push: `http://localhost:3100/loki/api/v1/push` |
+
+アプリのメトリクスは `prometheus/prometheus.yml` にジョブを追加し、`curl -X POST localhost:9090/-/reload` で反映します。
+
+### compose/registry
+
+```sh
+cd compose/registry && docker compose up -d
+docker tag local/toolbox localhost:5000/toolbox && docker push localhost:5000/toolbox
+podman push --tls-verify=false localhost:5000/toolbox      # podman は HTTP レジストリに明示が必要
+```
+
+### compose/s3
+
+```sh
+cd compose/s3 && docker compose up -d
+AWS_ACCESS_KEY_ID=devaccesskey AWS_SECRET_ACCESS_KEY=devsecretkey-change-me \
+  aws --endpoint-url http://localhost:8333 s3 mb s3://test
+```
+
+認証情報は `s3.json` の開発用ダミー値です。
+
+### podman で compose を使う場合
+
+docker-compose は API ソケットが必要です: `systemctl --user enable --now podman.socket`
+
 ## イメージの追加
 
 1. `<name>/Dockerfile` を作る（Makefile が自動で認識）
-2. `tests/smoke.sh` に `t_<name>()` を追加
-3. README の一覧に追記
+2. `tests/smoke.sh` に `t_<name>()` を追加（compose は `tests/compose.sh` に `c_<name>()`）
+3. 複数ターゲットなら Makefile の `TARGETS_<name>` / `MULTI` に追加
+4. README の一覧に追記
 
 ## 参考にした OSS
 
@@ -126,8 +252,9 @@ docker compose up -d postgres        # 一部だけ
 - [traefik/whoami](https://github.com/traefik/whoami), [mendhak/http-https-echo](https://github.com/mendhak/docker-http-https-echo) — echo サーバー
 - [linuxserver/openssh-server](https://github.com/linuxserver/docker-openssh-server) — SSH ターゲット
 - [devcontainers/images](https://github.com/devcontainers/images) — UID を合わせた開発用イメージ
+- [Shopify/toxiproxy](https://github.com/Shopify/toxiproxy), [Caddy](https://caddyserver.com/), [SeaweedFS](https://github.com/seaweedfs/seaweedfs), [Grafana LGTM](https://github.com/grafana/docker-otel-lgtm) — 上流イメージとして利用 / 構成の参考
 
-上記のコードは含まず、構成のアイデアのみ参考にしています。
+上流イメージはそのまま利用しており、各ソフトウェアのライセンスはそれぞれに従います。このリポジトリのコードは独自に書いたものです。
 
 ## License
 
