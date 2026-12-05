@@ -63,9 +63,9 @@ if [[ -z $image_user || $image_user == root || $image_user == 0 || $image_user =
 fi
 
 if [[ -n ${DRUN_ARGS:-} ]]; then
-    # Intentional word splitting of user-supplied extra options.
-    # shellcheck disable=SC2206
-    args+=(${DRUN_ARGS})
+    # Split on whitespace only (no glob expansion of e.g. "*").
+    read -r -a extra <<<"$DRUN_ARGS"
+    args+=("${extra[@]}")
 fi
 
 exec "$runtime" "${args[@]}" "$image" "$@"

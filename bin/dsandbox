@@ -55,6 +55,10 @@ if [[ -z $runtime ]]; then
     fi
 fi
 
+# At most 2 CPUs, but never more than the host has (the runtime rejects that).
+cpus=$(nproc 2>/dev/null || echo 1)
+(( cpus > 2 )) && cpus=2
+
 # shellcheck disable=SC2054  # commas belong to the --tmpfs option value
 args=(run --rm
     --pull=never
@@ -64,7 +68,7 @@ args=(run --rm
     --security-opt no-new-privileges
     --pids-limit 256
     --memory "$memory"
-    --cpus 2
+    --cpus "$cpus"
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m
     -e HOME=/tmp
 )
