@@ -9,7 +9,7 @@
 # - <image> without "/" or ":" is expanded to ${DRUN_PREFIX:-local}/<image>:latest.
 #
 # Environment:
-#   RUNTIME       docker or podman (auto-detected)
+#   RUNTIME       docker or podman (auto-detected, docker preferred)
 #   DRUN_PREFIX   image prefix (default: local)
 #   DRUN_ARGS     extra arguments for `run` (e.g. "-p 8080:8080 --net host")
 set -euo pipefail
@@ -31,10 +31,11 @@ fi
 
 runtime=${RUNTIME:-}
 if [[ -z $runtime ]]; then
-    if command -v podman >/dev/null 2>&1; then
-        runtime=podman
-    elif command -v docker >/dev/null 2>&1; then
+    # Same preference order as the Makefile, so built images are found.
+    if command -v docker >/dev/null 2>&1; then
         runtime=docker
+    elif command -v podman >/dev/null 2>&1; then
+        runtime=podman
     else
         echo "drun: neither podman nor docker found" >&2
         exit 127
@@ -48,6 +49,13 @@ if [[ $("$runtime" --version 2>/dev/null) == *[Pp]odman* ]]; then
     args+=(--userns=keep-id --security-opt label=disable)
 else
     args+=(--user "$(id -u):$(id -g)")
+fi
+
+# Images without a dedicated user have no home for the host UID; the runtime
+# would then fall back to the workdir and dotfiles would land in $PWD.
+image_user=$("$runtime" image inspect -f '{{.Config.User}}' "$image" 2>/dev/null || true)
+if [[ -z $image_user || $image_user == root || $image_user == 0 || $image_user == 0:* ]]; then
+    args+=(-e HOME=/tmp)
 fi
 
 if [[ -n ${DRUN_ARGS:-} ]]; then
