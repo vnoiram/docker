@@ -1,9 +1,13 @@
-"""HTTP contract checks for a running http-echo server."""
+"""HTTP and process lifecycle checks for http-echo, run from its app directory."""
 
 import http.client
 import json
 import os
+import selectors
+import signal
 import socket
+import subprocess
+import sys
 import unittest
 from contextlib import closing
 
@@ -69,9 +73,14 @@ class HttpEchoTest(unittest.TestCase):
 
     def test_limits_echoed_body_to_one_mebibyte(self):
         limit = b"x" * MAX_BODY
-        for suffix in (b"", b"!"):
-            with self.subTest(extra_bytes=len(suffix)):
-                status, _, body = self.request("POST", "/", body=limit + suffix)
+        for declared_length in (MAX_BODY, MAX_BODY + 1):
+            with self.subTest(content_length=declared_length):
+                # An oversized request must get a response without sending bytes
+                # beyond the limit, which the server would leave unread.
+                status, _, body = self.request(
+                    "POST", "/", body=limit,
+                    headers={"Content-Length": str(declared_length)},
+                )
 
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(body)["body"], limit.decode())
@@ -125,6 +134,51 @@ class HttpEchoTest(unittest.TestCase):
         self.assertEqual(fields[b"content-type"], get_headers["Content-Type"])
         self.assertEqual(fields[b"content-length"], get_headers["Content-Length"])
         self.assertEqual(body, b"")
+
+
+class HttpEchoLifecycleTest(unittest.TestCase):
+    def test_import_does_not_start_server(self):
+        result = subprocess.run(
+            [sys.executable, "-c", "import echo"],
+            env={**os.environ, "PORT": "0"},
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"")
+
+    def test_sigint_exits_cleanly_after_startup(self):
+        with socket.socket() as listener:
+            listener.bind((HOST, 0))
+            port = listener.getsockname()[1]
+
+        with subprocess.Popen(
+            [sys.executable, "-u", "echo.py"],
+            env={**os.environ, "PORT": str(port)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as server:
+            try:
+                with selectors.DefaultSelector() as ready:
+                    ready.register(server.stdout, selectors.EVENT_READ)
+                    self.assertTrue(ready.select(timeout=5), "server startup timed out")
+                    expected = f"http-echo listening on :{port}\n".encode()
+                    self.assertEqual(server.stdout.readline(), expected)
+                # Wait for an HTTP response so SIGINT lands inside serve_forever.
+                with closing(http.client.HTTPConnection(HOST, port, timeout=5)) as connection:
+                    connection.request("GET", "/healthz")
+                    self.assertEqual(connection.getresponse().read(), b"ok\n")
+
+                server.send_signal(signal.SIGINT)
+                _, stderr = server.communicate(timeout=5)
+
+                self.assertEqual(server.returncode, 0, stderr.decode())
+                self.assertNotIn(b"Traceback", stderr)
+            finally:
+                if server.poll() is None:
+                    server.kill()
 
 
 if __name__ == "__main__":

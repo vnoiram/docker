@@ -152,10 +152,10 @@ t_http-echo() {
     local c; c=$(cname http-echo)
     rt run -d --name "$c" "$(img http-echo)" >/dev/null
     check "http-echo /healthz" wait_for rt exec "$c" wget -qO- http://127.0.0.1:8080/healthz
-    if rt exec -i "$c" python - < tests/http_echo.py; then
-        ok "http-echo HTTP behavior"
+    if rt exec -i -w /app "$c" python - < tests/http_echo.py; then
+        ok "http-echo HTTP and process behavior"
     else
-        ng "http-echo HTTP behavior"
+        ng "http-echo HTTP and process behavior"
     fi
     check "http-echo stops quickly" stops_fast "$c"
     cleanup "$c"
