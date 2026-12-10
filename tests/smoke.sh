@@ -161,19 +161,89 @@ t_http-echo() {
     cleanup "$c"
 }
 
+sshd_login() {
+    local c=$1
+    shift
+    rt exec "$c" ssh -o StrictHostKeyChecking=no -o BatchMode=yes \
+        "$@" user@127.0.0.1 'sudo -n true'
+}
+
+sshd_refuses() {
+    local output
+    output=$(sshd_login "$@" 2>&1) && return 1
+    [[ $output == *"Permission denied (publickey)."* ]]
+}
+
 t_sshd() {
-    local c; c=$(cname sshd)
-    local keydir; keydir=$(mktemp -d "$TMP/sshkey.XXXXXX")
+    local c keydir
+    c=$(cname sshd)
+    keydir=$(mktemp -d "$TMP/sshkey.XXXXXX")
     ssh-keygen -q -t ed25519 -N '' -f "$keydir/id_ed25519"
     rt run -d --name "$c" -e AUTHORIZED_KEYS="$(cat "$keydir/id_ed25519.pub")" "$(img sshd)" >/dev/null
     # Log in from a client inside the container's own network namespace.
     rt cp "$keydir/id_ed25519" "$c:/tmp/key" >/dev/null
     rt exec "$c" chmod 600 /tmp/key
-    check "sshd pubkey login" wait_for rt exec "$c" \
-        ssh -i /tmp/key -o StrictHostKeyChecking=no -o BatchMode=yes user@127.0.0.1 'sudo -n true && echo ok'
-    check "sshd rejects password auth" bash -c \
-        "! $RUNTIME exec $c ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o PubkeyAuthentication=no user@127.0.0.1 true"
+    check "sshd accepts a key from the environment" wait_for sshd_login "$c" -i /tmp/key
+    check "sshd rejects login without public-key authentication" sshd_refuses "$c" -o PubkeyAuthentication=no
     cleanup "$c"
+
+    c=$(cname sshd-mounted)
+    rt run -d --name "$c" -v "$PWD/$keydir/id_ed25519.pub:/etc/ssh/authorized_keys.d/user:ro" \
+        --security-opt label=disable "$(img sshd)" >/dev/null
+    rt cp "$keydir/id_ed25519" "$c:/tmp/key" >/dev/null
+    rt exec "$c" chmod 600 /tmp/key
+    check "sshd accepts a mounted authorized key" wait_for sshd_login "$c" -i /tmp/key
+    cleanup "$c"
+
+    c=$(cname sshd-no-key)
+    rt run -d --name "$c" "$(img sshd)" >/dev/null
+    check "sshd refuses login when no key is configured" wait_for sshd_refuses "$c"
+    check "sshd warns when no key is configured" bash -o pipefail -c \
+        '"$1" logs "$2" 2>&1 | grep -F "warning: no authorized key configured"' _ "$RUNTIME" "$c"
+    cleanup "$c"
+}
+
+check_builder_go() {
+    check "builder:$1 compiles and runs Go as a non-root user" \
+        rt run --rm "$(img builder "$1")" sh -ec '
+            test "$(id -u)" -ne 0
+            mkdir -p "$(go env GOPATH)"
+            cd "$(mktemp -d)"
+            printf "%s\n" "package main" "func main() { println(\"go ok\") }" > main.go
+            go build -o hello main.go
+            test "$(./hello 2>&1)" = "go ok"'
+}
+
+check_builder_rust() {
+    check "builder:$1 compiles and runs Rust as a non-root user" \
+        rt run --rm "$(img builder "$1")" sh -ec '
+            test "$(id -u)" -ne 0
+            cargo --version
+            cargo clippy --version
+            rustfmt --version
+            cd "$(mktemp -d)"
+            printf "%s\n" "fn main() { println!(\"rust ok\"); }" > main.rs
+            rustc main.rs -o hello
+            test "$(./hello)" = "rust ok"'
+}
+
+check_builder_node() {
+    check "builder:$1 runs Node.js, npm and Corepack as a non-root user" \
+        rt run --rm "$(img builder "$1")" sh -ec '
+            test "$(id -u)" -ne 0
+            test "$(node -p "20 + 22")" = 42
+            npm --version
+            corepack --version
+            test -w "$(npm config get cache)"'
+}
+
+t_builder-go() { check_builder_go go; }
+t_builder-rust() { check_builder_rust rust; }
+t_builder-node() { check_builder_node node; }
+t_builder-full() {
+    check_builder_go full
+    check_builder_rust full
+    check_builder_node full
 }
 
 t_builder-win() {
@@ -313,8 +383,8 @@ _https-proxy() {
 t_https-proxy() { build http-echo && build nettools && with_net _https-proxy; }
 
 mapfile -t all < <(find . -mindepth 2 -maxdepth 2 -name Dockerfile -printf '%h\n' | sed 's|^\./||' | sort)
-# Extra stages tested by default; heavy ones (docs-full, builder-full, ...)
-# can be given explicitly: ./tests/smoke.sh docs-full
+# Extra stages can be given explicitly: ./tests/smoke.sh docs-full.
+# builder-win is also included in the default suite.
 all+=(builder-win)
 targets=("${@:-${all[@]}}")
 

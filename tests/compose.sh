@@ -33,18 +33,47 @@ stack=""
 dc() { "${compose_cmd[@]}" -p "smoke-$stack" --project-directory "compose/$stack" -f "compose/$stack/compose.yaml" "$@"; }
 http() { curl -fsS -m 5 "$@"; }
 
-pg_ok()     { [[ $(dc exec -T postgres psql -U dev -d dev -tAc 'select 1') == 1 ]]; }
-valkey_ok() { [[ $(dc exec -T valkey valkey-cli ping) == PONG ]]; }
+pg_ok() {
+    local sql='CREATE TEMP TABLE smoke (value text);
+        INSERT INTO smoke VALUES ('"'"'hello postgres'"'"');
+        SELECT value FROM smoke;'
+    [[ $(dc exec -T postgres psql -U dev -d dev -qAtv ON_ERROR_STOP=1 -c "$sql") == "hello postgres" ]]
+}
+
+valkey_ok() {
+    [[ $(dc exec -T valkey valkey-cli SET smoke:key "hello valkey" EX 60) == OK ]] &&
+        [[ $(dc exec -T valkey valkey-cli GET smoke:key) == "hello valkey" ]]
+}
+
+send_smoke_mail() {
+    printf 'From: sender@example.com\r\nTo: recipient@example.com\r\nSubject: Compose smoke\r\n\r\nhello\r\n' |
+        curl -fsS -m 10 --mail-from sender@example.com --mail-rcpt recipient@example.com \
+            --upload-file - "smtp://127.0.0.1:$MAILPIT_SMTP_PORT"
+}
+
+mailpit_received() {
+    http "http://127.0.0.1:$MAILPIT_UI_PORT/api/v1/messages" |
+        python3 -c 'import json, sys
+messages = json.load(sys.stdin)["messages"]
+sys.exit(not any(message["Subject"] == "Compose smoke" for message in messages))'
+}
 
 c_devstack() {
-    check "devstack up (healthy)" dc up -d --wait
-    check "devstack postgres query" pg_ok
-    check "devstack valkey ping" valkey_ok
-    check "devstack mailpit api" wait_for http "http://127.0.0.1:$MAILPIT_UI_PORT/api/v1/info"
+    check "devstack writes and reads PostgreSQL data" pg_ok
+    check "devstack writes and reads a Valkey key" valkey_ok
+    check "devstack delivers SMTP mail" wait_for send_smoke_mail
+    check "devstack lists the delivered mail in Mailpit" wait_for mailpit_received
+}
+
+scrapes_up() {
+    http "http://127.0.0.1:$PROMETHEUS_PORT/api/v1/targets" |
+        python3 -c 'import json, sys
+targets = json.load(sys.stdin)["data"]["activeTargets"]
+up_jobs = {target["labels"]["job"] for target in targets if target["health"] == "up"}
+sys.exit(not {"prometheus", "grafana", "loki"} <= up_jobs)'
 }
 
 c_observability() {
-    check "observability up" dc up -d --wait
     check "prometheus ready" wait_for -t 60 http "http://127.0.0.1:$PROMETHEUS_PORT/-/ready"
     check "grafana healthy" wait_for -t 90 http "http://127.0.0.1:$GRAFANA_PORT/api/health"
     check "grafana has Prometheus and Loki datasources" bash -c \
@@ -56,38 +85,51 @@ c_observability() {
         "http://127.0.0.1:$LOKI_PORT/loki/api/v1/push"
     check "loki returns the pushed line" wait_for -t 30 bash -c \
         "curl -fsS -G --data-urlencode 'query={job=\"smoke\"}' http://127.0.0.1:$LOKI_PORT/loki/api/v1/query_range | grep -q 'hello smoke'"
-    check "prometheus scrapes loki and grafana" wait_for -t 60 bash -c \
-        "[ \$(curl -fsS http://127.0.0.1:$PROMETHEUS_PORT/api/v1/targets | grep -o '\"health\":\"up\"' | wc -l) -ge 3 ]"
+    check "prometheus scrapes all three configured jobs" wait_for -t 60 scrapes_up
 }
 
 c_registry() {
-    check "registry up" dc up -d --wait
     check "registry api" wait_for http "http://127.0.0.1:$REGISTRY_PORT/v2/"
     local ref="127.0.0.1:$REGISTRY_PORT/smoke/alp-loop:test"
-    local push=(push)
-    is_podman && push+=(--tls-verify=false)
+    local transport=()
+    is_podman && transport+=(--tls-verify=false)
     if rt image inspect "$PREFIX/alp-loop:$TAG" >/dev/null 2>&1 || make --no-print-directory alp-loop >/dev/null 2>&1; then
         rt tag "$PREFIX/alp-loop:$TAG" "$ref"
-        check "registry accepts a push" rt "${push[@]}" "$ref"
+        check "registry accepts a push" rt push "${transport[@]}" "$ref"
         check "registry lists the pushed repo" bash -c \
             "curl -fsS http://127.0.0.1:$REGISTRY_PORT/v2/_catalog | grep -q smoke/alp-loop"
+        check "registry tag can be removed locally" rt rmi "$ref"
+        check "registry serves the pushed manifest and layers" rt pull "${transport[@]}" "$ref"
         rt rmi "$ref" >/dev/null 2>&1 || true
     else
         ng "registry: could not build alp-loop for push test"
     fi
 }
 
+http_status_is() {
+    local expected=$1
+    shift
+    [[ $(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$@") == "$expected" ]]
+}
+
 c_s3() {
-    check "s3 up" dc up -d --wait
     # Development-only credentials from compose/s3/s3.json.
     local key=devaccesskey secret=devsecretkey-change-me
-    local s3=(curl -fsS -m 10 --aws-sigv4 "aws:amz:us-east-1:s3" --user "$key:$secret")
-    local base="http://127.0.0.1:$S3_PORT"
-    check "s3 create bucket" wait_for -t 60 "${s3[@]}" -X PUT "$base/smoke-bucket"
-    check "s3 put object" bash -c "echo hello-s3 | $(printf '%q ' "${s3[@]}") -X PUT --data-binary @- $base/smoke-bucket/hello.txt"
-    check "s3 get object" bash -c "$(printf '%q ' "${s3[@]}") $base/smoke-bucket/hello.txt | grep -qx hello-s3"
-    check "s3 rejects bad credentials" bash -c \
-        "! curl -fsS -m 10 --aws-sigv4 aws:amz:us-east-1:s3 --user '$key:not-$secret' $base/smoke-bucket/hello.txt" # gitleaks:allow (dummy value)
+    local auth=(--aws-sigv4 aws:amz:us-east-1:s3 --user "$key:$secret")
+    local bucket="http://127.0.0.1:$S3_PORT/smoke-bucket"
+    local file="$TMP/s3-object"
+    printf 'hello-s3\n' > "$file"
+    check "s3 create bucket" wait_for -t 60 http -X PUT "${auth[@]}" "$bucket"
+    # SeaweedFS can initialize a volume on the first write. Repeating this PUT
+    # uses the same key and bytes, and curl bounds the retries.
+    check "s3 put object" curl -fsS -m 20 --retry 2 --retry-all-errors --retry-max-time 40 \
+        -X PUT --data-binary "@$file" "${auth[@]}" "$bucket/hello.txt"
+    check "s3 get object" http -o "$file.download" "${auth[@]}" "$bucket/hello.txt"
+    check "s3 returned the uploaded bytes" cmp "$file" "$file.download"
+    check "s3 rejects bad credentials with 403" http_status_is 403 \
+        --aws-sigv4 aws:amz:us-east-1:s3 --user "$key:not-$secret" "$bucket/hello.txt" # gitleaks:allow (dummy value)
+    check "s3 deletes the object" http_status_is 204 -X DELETE "${auth[@]}" "$bucket/hello.txt"
+    check "s3 returns 404 for the deleted object" http_status_is 404 "${auth[@]}" "$bucket/hello.txt"
 }
 
 mapfile -t all < <(find compose -mindepth 2 -maxdepth 2 -name compose.yaml -printf '%h\n' | sed 's|^compose/||' | sort)
@@ -96,8 +138,13 @@ targets=("${@:-${all[@]}}")
 for stack in "${targets[@]}"; do
     echo "== compose/$stack"
     if ! declare -F "c_$stack" >/dev/null; then ng "compose/$stack has no test"; continue; fi
-    check "compose/$stack config valid" dc config -q
-    "c_$stack"
+    if dc config -q && dc up -d --wait >"$LOGS/compose-$stack.log" 2>&1; then
+        ok "compose/$stack config valid and services ready"
+        "c_$stack"
+    else
+        ng "compose/$stack could not start"
+        if [[ -f $LOGS/compose-$stack.log ]]; then tail -n 30 "$LOGS/compose-$stack.log" >&2; fi
+    fi
     dc down -v --remove-orphans >/dev/null 2>&1 || ng "compose/$stack down"
 done
 

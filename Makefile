@@ -5,7 +5,9 @@
 #   make <image>          build one image (e.g. make nettools)
 #   make <image>-<target> build a stage of a multi-target image
 #                         (e.g. make builder-rust, make docs-full)
-#   make test             build + run smoke tests
+#   make test             run CLI tests and default image smoke tests
+#   make test-cli         run CLI tests without a container runtime
+#   make test-all         test all image stages and compose stacks
 #   make test-compose     start each compose stack and check it
 #   make lint             hadolint + shellcheck (via containers)
 #   make scan             run secscan on this repository
@@ -31,18 +33,19 @@ TARGETS_builder := base go rust node full win
 TARGETS_docs    := base full
 MULTI           := builder docs
 MULTI_RULES     := $(foreach i,$(MULTI),$(addprefix $(i)-,$(TARGETS_$(i))))
+EXTRA_TEST_STAGES := $(filter-out $(addsuffix -base,$(MULTI)) builder-win,$(MULTI_RULES))
 
 # Images that take the host UID/GID as build args.
 UID_IMAGES := builder
 
 SHELL_SCRIPTS := $(sort $(wildcard bin/* tests/*.sh */*.sh))
 
-.PHONY: help build test test-compose lint scan clean $(IMAGES) $(MULTI_RULES)
+.PHONY: help build test test-cli test-all test-compose lint scan clean $(IMAGES) $(MULTI_RULES)
 
 help:
 	@echo "images: $(IMAGES)"
 	@echo "multi-target: $(MULTI_RULES)"
-	@echo "usage: make <image> | make build | make test | make test-compose | make lint"
+	@echo "usage: make <image> | make build | make test | make test-all | make lint"
 
 build: $(IMAGES)
 
@@ -62,11 +65,18 @@ $(MULTI_RULES):
 	  -t $(PREFIX)/$(call image_of,$@):$(if $(filter base,$(call target_of,$@)),$(TAG),$(call target_of,$@)) \
 	  $(call image_of,$@)
 
-test:
+test: test-cli
 	RUNTIME=$(RUNTIME) PREFIX=$(PREFIX) TAG=$(TAG) ./tests/smoke.sh
 
+test-cli:
+	python3 tests/cli.py
+
+test-all: test-cli
+	RUNTIME=$(RUNTIME) PREFIX=$(PREFIX) TAG=$(TAG) ./tests/smoke.sh $(IMAGES) builder-win $(EXTRA_TEST_STAGES)
+	$(MAKE) test-compose
+
 test-compose:
-	./tests/compose.sh
+	RUNTIME=$(RUNTIME) PREFIX=$(PREFIX) TAG=$(TAG) ./tests/compose.sh
 
 lint:
 	@for f in $(addsuffix /Dockerfile,$(IMAGES)); do \

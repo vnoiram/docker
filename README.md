@@ -39,7 +39,9 @@ make              # 一覧表示
 make build        # 全イメージをビルド
 make nettools     # 個別ビルド
 make builder-rust # 複数ターゲットを持つイメージのステージ指定
-make test         # ビルド + スモークテスト（重いステージは ./tests/smoke.sh docs-full のように個別指定）
+make test         # CLIテスト + 既定のイメージのビルドとスモークテスト
+make test-cli     # ランタイム不要のCLIテスト（Python 3.11+）
+make test-all     # CLI・全イメージステージ・全Composeスタックをテスト
 make test-compose # compose スタックを起動して疎通確認（別プロジェクト名・別ポートで実行）
 make lint         # hadolint + shellcheck（コンテナで実行。バージョンは HADOLINT_VERSION / SHELLCHECK_VERSION で固定）
 make scan         # このリポジトリ自体を secscan で検査
@@ -47,7 +49,9 @@ make clean        # テストの作業ファイル（tests/.tmp）を削除
 ```
 
 `docker` / `podman` は自動判別します（`make RUNTIME=podman ...` で明示可）。
-テストの作業ファイルは実行ごとに削除されます（調査用に残すなら `KEEP_TMP=1`）。ビルドログは `tests/.tmp/logs/` に残ります。
+テストの作業ファイルは実行ごとに削除されます（調査用に残すなら `KEEP_TMP=1`）。ビルドと Compose の起動ログは `tests/.tmp/logs/` に残ります。
+個別のイメージやステージは `./tests/smoke.sh docs-full` のように指定できます。
+`kcov` があれば `KCOV=kcov make test-cli` で `drun`・`dsandbox`・`md2pdf`・`secscan` の行カバレッジを測れます。レポートは `tests/.tmp/cli-coverage-*/kcov-merged/` に出力されます。
 
 ### bin/drun — カレントディレクトリでツールを実行
 
