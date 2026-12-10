@@ -152,22 +152,11 @@ t_http-echo() {
     local c; c=$(cname http-echo)
     rt run -d --name "$c" "$(img http-echo)" >/dev/null
     check "http-echo /healthz" wait_for rt exec "$c" wget -qO- http://127.0.0.1:8080/healthz
-    check "http-echo echoes headers" rt exec "$c" sh -c \
-        'wget -qO- --header "X-Smoke: yes" "http://127.0.0.1:8080/a?b=1" | grep -q "\"X-Smoke\": \"yes\""'
-    check "http-echo /status/418" rt exec "$c" python -c \
-        'import urllib.request as u, urllib.error as e
-try: u.urlopen("http://127.0.0.1:8080/status/418")
-except e.HTTPError as x: raise SystemExit(0 if x.code == 418 else 1)
-raise SystemExit(1)'
-    check "http-echo rejects bad Content-Length with 400" rt exec "$c" python -c \
-        'import http.client as h
-c = h.HTTPConnection("127.0.0.1", 8080); c.putrequest("POST", "/")
-c.putheader("Content-Length", "abc"); c.endheaders()
-raise SystemExit(0 if c.getresponse().status == 400 else 1)'
-    check "http-echo /status/204 has no body" rt exec "$c" python -c \
-        'import http.client as h
-c = h.HTTPConnection("127.0.0.1", 8080); c.request("GET", "/status/204"); r = c.getresponse()
-raise SystemExit(0 if r.status == 204 and r.getheader("Content-Length") is None and r.read() == b"" else 1)'
+    if rt exec -i "$c" python - < tests/http_echo.py; then
+        ok "http-echo HTTP behavior"
+    else
+        ng "http-echo HTTP behavior"
+    fi
     check "http-echo stops quickly" stops_fast "$c"
     cleanup "$c"
 }
