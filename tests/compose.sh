@@ -2,8 +2,7 @@
 # Bring up each compose stack, check it works, and tear it down again.
 #   ./tests/compose.sh [stack...]      (stacks: directories under compose/)
 #
-# Stacks run under a separate project name ("smoke-<stack>") and on
-# non-default ports, so they do not touch stacks you are running yourself.
+# Each run uses its own project names and binds non-default localhost ports.
 # Their volumes are removed afterwards.
 #
 # Environment: COMPOSE (command, auto-detected), RUNTIME
@@ -13,14 +12,16 @@ cd "$(dirname "$0")/.." || exit 2
 # shellcheck source=tests/lib.sh
 source tests/lib.sh
 
-if [[ -z ${COMPOSE:-} ]]; then
-    if docker compose version >/dev/null 2>&1; then COMPOSE="docker compose"
-    elif command -v docker-compose >/dev/null 2>&1; then COMPOSE="docker-compose"
-    elif podman compose version >/dev/null 2>&1; then COMPOSE="podman compose"
-    else echo "compose.sh: no compose command found" >&2; exit 2
-    fi
+if [[ -n ${COMPOSE:-} ]]; then
+    read -r -a compose_cmd <<<"$COMPOSE"
+elif rt compose version >/dev/null 2>&1; then
+    compose_cmd=("$RUNTIME" compose)
+elif [[ ${RUNTIME##*/} == docker ]] && command -v docker-compose >/dev/null 2>&1; then
+    compose_cmd=(docker-compose)
+else
+    echo "compose.sh: no compose command found for $RUNTIME" >&2
+    exit 2
 fi
-read -r -a compose_cmd <<<"$COMPOSE"
 
 # Ports used by the smoke projects (defaults + 20000).
 export BIND_ADDR=127.0.0.1
@@ -29,15 +30,42 @@ export PROMETHEUS_PORT=29090 LOKI_PORT=23100 GRAFANA_PORT=23000
 export REGISTRY_PORT=25000
 export S3_PORT=28333
 
+run_id=${TMP##*.}
 stack=""
-dc() { "${compose_cmd[@]}" -p "smoke-$stack" --project-directory "compose/$stack" -f "compose/$stack/compose.yaml" "$@"; }
+cleanup_needed=0
+registry_ref=""
+dc() { "${compose_cmd[@]}" -p "smoke-$stack-${run_id,,}" --project-directory "compose/$stack" -f "compose/$stack/compose.yaml" "$@"; }
+
+cleanup_stack() {
+    (( cleanup_needed )) || return 0
+    cleanup_needed=0
+    if [[ -n $registry_ref ]]; then
+        rt rmi "$registry_ref" >/dev/null 2>&1 || true
+        registry_ref=""
+    fi
+    dc down -v --remove-orphans >/dev/null 2>&1
+}
+
+cleanup_run() {
+    cleanup_stack || echo "compose/$stack: cleanup failed" >&2
+    cleanup_tmp
+}
+trap cleanup_run EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 http() { curl -fsS -m 5 "$@"; }
 
 pg_ok() {
-    local sql='CREATE TEMP TABLE smoke (value text);
-        INSERT INTO smoke VALUES ('"'"'hello postgres'"'"');
-        SELECT value FROM smoke;'
-    [[ $(dc exec -T postgres psql -U dev -d dev -qAtv ON_ERROR_STOP=1 -c "$sql") == "hello postgres" ]]
+    local sql="CREATE TEMP TABLE smoke (value text);
+        INSERT INTO smoke VALUES ('hello postgres');
+        SELECT value FROM smoke;"
+    local value
+    # The database settings come from the Postgres container.
+    # shellcheck disable=SC2016
+    value=$(dc exec -T postgres sh -c \
+        'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qAtv ON_ERROR_STOP=1 -c "$1"' _ "$sql") &&
+        [[ $value == "hello postgres" ]]
 }
 
 valkey_ok() {
@@ -90,26 +118,30 @@ c_observability() {
 
 c_registry() {
     check "registry api" wait_for http "http://127.0.0.1:$REGISTRY_PORT/v2/"
-    local ref="127.0.0.1:$REGISTRY_PORT/smoke/alp-loop:test"
+    local ref="127.0.0.1:$REGISTRY_PORT/smoke/alp-loop:${run_id,,}"
     local transport=()
     is_podman && transport+=(--tls-verify=false)
     if rt image inspect "$PREFIX/alp-loop:$TAG" >/dev/null 2>&1 || make --no-print-directory alp-loop >/dev/null 2>&1; then
-        rt tag "$PREFIX/alp-loop:$TAG" "$ref"
+        if ! rt tag "$PREFIX/alp-loop:$TAG" "$ref"; then
+            ng "registry: could not tag the local smoke image"
+            return
+        fi
+        registry_ref=$ref
         check "registry accepts a push" rt push "${transport[@]}" "$ref"
         check "registry lists the pushed repo" bash -c \
             "curl -fsS http://127.0.0.1:$REGISTRY_PORT/v2/_catalog | grep -q smoke/alp-loop"
         check "registry tag can be removed locally" rt rmi "$ref"
         check "registry serves the pushed manifest and layers" rt pull "${transport[@]}" "$ref"
-        rt rmi "$ref" >/dev/null 2>&1 || true
     else
         ng "registry: could not build alp-loop for push test"
     fi
 }
 
 http_status_is() {
-    local expected=$1
+    local expected=$1 actual
     shift
-    [[ $(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$@") == "$expected" ]]
+    actual=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$@") &&
+        [[ $actual == "$expected" ]]
 }
 
 c_s3() {
@@ -138,14 +170,21 @@ targets=("${@:-${all[@]}}")
 for stack in "${targets[@]}"; do
     echo "== compose/$stack"
     if ! declare -F "c_$stack" >/dev/null; then ng "compose/$stack has no test"; continue; fi
-    if dc config -q && dc up -d --wait >"$LOGS/compose-$stack.log" 2>&1; then
+    log="$LOGS/compose-$stack-${run_id,,}.log"
+    if ! dc config -q >"$log" 2>&1; then
+        ng "compose/$stack config invalid"
+        tail -n 30 "$log" >&2
+        continue
+    fi
+    cleanup_needed=1
+    if dc up -d --wait --wait-timeout 120 >>"$log" 2>&1; then
         ok "compose/$stack config valid and services ready"
         "c_$stack"
     else
         ng "compose/$stack could not start"
-        if [[ -f $LOGS/compose-$stack.log ]]; then tail -n 30 "$LOGS/compose-$stack.log" >&2; fi
+        tail -n 30 "$log" >&2
     fi
-    dc down -v --remove-orphans >/dev/null 2>&1 || ng "compose/$stack down"
+    cleanup_stack || ng "compose/$stack down"
 done
 
 summary

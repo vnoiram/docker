@@ -52,7 +52,7 @@ class CliTest(unittest.TestCase):
             scratch = ROOT / "tests/.tmp"
             scratch.mkdir(parents=True, exist_ok=True)
             report = tempfile.mkdtemp(prefix="cli-coverage-", dir=scratch)
-            cls.coverage_command = [executable, "--bash-dont-parse-binary-dir", report]
+            cls.coverage_command = [Path(executable).absolute(), "--bash-dont-parse-binary-dir", report]
             print(f"Shell coverage reports: {report}", flush=True)
 
     def setUp(self):
@@ -70,7 +70,10 @@ class CliTest(unittest.TestCase):
             self.env.pop(name, None)
         for command in ("bash", "sed", "id", "realpath", "basename", "mkdir",
                         "find", "git", "head"):
-            (self.bin / command).symlink_to(shutil.which(command))
+            executable = shutil.which(command)
+            if executable is None:
+                self.fail(f"required test command not found: {command}")
+            (self.bin / command).symlink_to(Path(executable).absolute())
 
     def stub(self, *names):
         for name in names:

@@ -11,7 +11,6 @@ import sys
 import unittest
 from contextlib import closing
 
-
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("PORT", "8080"))
 MAX_BODY = 1024 * 1024

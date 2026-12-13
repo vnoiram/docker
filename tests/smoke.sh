@@ -29,7 +29,7 @@ trap cleanup_run EXIT
 stops_fast() {
     local start end
     start=$(date +%s)
-    rt stop -t 10 "$1" >/dev/null
+    rt stop -t 10 "$1" >/dev/null || return
     end=$(date +%s)
     (( end - start < 5 ))
 }
@@ -158,6 +158,12 @@ t_http-echo() {
         ng "http-echo HTTP and process behavior"
     fi
     check "http-echo stops quickly" stops_fast "$c"
+    local exit_code
+    if exit_code=$(rt inspect --format '{{.State.ExitCode}}' "$c") && [[ $exit_code == 0 ]]; then
+        ok "http-echo exits successfully after SIGTERM"
+    else
+        ng "http-echo exits successfully after SIGTERM (exit code: ${exit_code:-unknown})"
+    fi
     cleanup "$c"
 }
 
