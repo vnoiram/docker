@@ -3,6 +3,7 @@ ai-design/
 
 # Local env / secrets
 .env
+.env.production
 *.local
 compose/**/.env
 
