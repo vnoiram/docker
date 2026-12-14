@@ -24,6 +24,19 @@ with open(os.environ["CALL_LOG"], "a", encoding="utf-8") as log:
 if name in ("docker", "podman"):
     if args == ["--version"]:
         print(f"{name} version test")
+    elif args[:2] == ["container", "inspect"]:
+        sys.exit(int(os.environ.get("CONTAINER_INSPECT_STATUS", "1")))
+    elif args[:2] == ["container", "commit"]:
+        print("sha256:snapshot")
+        sys.exit(int(os.environ.get("COMMIT_STATUS", "0")))
+    elif args[:1] == ["create"]:
+        print("debug-id")
+        sys.exit(int(os.environ.get("CREATE_STATUS", "0")))
+    elif args[:1] == ["exec"]:
+        sys.exit(int(os.environ.get("EXEC_STATUS", "0")))
+    elif args[:1] == ["start"]:
+        print(args[1])
+        sys.exit(int(os.environ.get("START_STATUS", "0")))
     elif args[:2] == ["image", "inspect"]:
         print(os.environ.get("IMAGE_USER", ""))
         sys.exit(int(os.environ.get("INSPECT_STATUS", "0")))
@@ -69,7 +82,7 @@ class CliTest(unittest.TestCase):
                      "HADOLINT_FAILURE_THRESHOLD"):
             self.env.pop(name, None)
         for command in ("bash", "sed", "id", "realpath", "basename", "mkdir",
-                        "find", "git", "head"):
+                        "find", "git", "head", "cat"):
             executable = shutil.which(command)
             if executable is None:
                 self.fail(f"required test command not found: {command}")
@@ -137,6 +150,81 @@ class CliTest(unittest.TestCase):
         argv = self.calls()[-1]
         self.assertEqual(argv[0], "podman")
         self.assertEqual(argv[-3:], ["-e", "HOME=/tmp", "local/toolbox:latest"])
+
+    def test_dloop_usage_and_missing_runtime(self):
+        self.assertIn("dloop <container>", self.run_cli("bin/dloop", "--help").stdout)
+        for args in ((), ("--image", "alpine"), ("--rm",), ("app", "bad name")):
+            with self.subTest(args=args):
+                self.run_cli("bin/dloop", *args, status=2)
+                self.assertEqual(self.calls(), [])
+        result = self.run_cli("bin/dloop", "app", status=127)
+        self.assertIn("neither docker nor podman found", result.stderr)
+
+    def test_dloop_snapshots_container_and_replaces_startup(self):
+        self.stub("docker", "podman")
+        result = self.run_cli("bin/dloop", "app")
+
+        self.assertEqual(result.stdout, "debug-id\n")
+        self.assertIn("sha256:snapshot", result.stderr)
+        self.assertIn("docker exec -it app-debug /bin/sh", result.stderr)
+        self.assertEqual(self.calls(), [
+            ["docker", "container", "inspect", "app-debug"],
+            ["docker", "container", "commit", "app"],
+            ["docker", "create", "--name", "app-debug", "--pull=never", "--init",
+             "--no-healthcheck", "--label", "com.docker.compose.project=",
+             "--label", "io.podman.compose.project=", "--stop-signal", "SIGTERM",
+             "--entrypoint", "sleep",
+             "sha256:snapshot", "infinity"],
+            ["docker", "start", "debug-id"],
+            ["docker", "exec", "debug-id", "sleep", "0"],
+        ])
+
+    def test_dloop_image_mode_skips_snapshot_and_uses_requested_runtime(self):
+        self.stub("docker", "podman")
+        self.run_cli("bin/dloop", "--image", "example/app:v1", "debug", RUNTIME="podman")
+
+        inspect, create, start, probe = self.calls()
+        self.assertEqual(inspect, ["podman", "container", "inspect", "debug"])
+        self.assertEqual(create[:4], ["podman", "create", "--name", "debug"])
+        self.assertEqual(create[-2:], ["example/app:v1", "infinity"])
+        self.assertEqual(start, ["podman", "start", "debug-id"])
+        self.assertEqual(probe, ["podman", "exec", "debug-id", "sleep", "0"])
+
+    def test_dloop_destination_collision_does_not_snapshot(self):
+        self.stub("docker")
+        result = self.run_cli("bin/dloop", "app", "taken", status=1, CONTAINER_INSPECT_STATUS="0")
+        self.assertIn("container already exists: taken", result.stderr)
+        self.assertEqual(self.calls(), [["docker", "container", "inspect", "taken"]])
+
+    def test_dloop_failed_commit_and_create_stop_before_start(self):
+        self.stub("docker")
+        for env, command in (({"COMMIT_STATUS": "7"}, "container"), ({"CREATE_STATUS": "7"}, "create")):
+            with self.subTest(env=env):
+                result = self.run_cli("bin/dloop", "app", status=7, **env)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.calls()[-1][1], command)
+                self.assertFalse(any(call[1] == "start" for call in self.calls()))
+
+    def test_dloop_start_failure_removes_only_the_new_container(self):
+        self.stub("docker")
+        result = self.run_cli("bin/dloop", "app", status=8, START_STATUS="8")
+
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.calls()[-2:], [
+            ["docker", "start", "debug-id"],
+            ["docker", "rm", "-fv", "debug-id"],
+        ])
+
+    def test_dloop_wait_process_failure_removes_new_container(self):
+        self.stub("docker")
+        result = self.run_cli("bin/dloop", "app", status=9, EXEC_STATUS="9")
+
+        self.assertEqual(result.stdout, "")
+        self.assertIn("could not keep app-debug running", result.stderr)
+        self.assertEqual(self.calls()[-2:], [
+            ["docker", "exec", "debug-id", "sleep", "0"],
+            ["docker", "rm", "-fv", "debug-id"],
+        ])
 
     def test_dsandbox_usage_errors_never_call_runtime(self):
         self.stub("docker")

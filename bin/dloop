@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+Start an idle copy for inspection with docker/podman exec.
+
+Usage:
+  dloop <container> [name]
+  dloop --image <local-image> <name>
+
+Examples:
+  dloop app
+  docker exec -it app-debug /bin/sh
+  dloop --image local/http-echo:latest echo-debug
+
+Without --image, snapshot a running or stopped container (excluding mounts).
+The default name is <container>-debug. The image must provide sleep.
+Use RUNTIME=podman to select Podman explicitly.
+HELP
+}
+
+usage_error() {
+    printf 'dloop: %s\nSee dloop --help.\n' "$1" >&2
+    exit 2
+}
+
+case ${1:-} in
+    -h|--help) usage; exit 0 ;;
+esac
+
+source_type=container
+if [[ ${1:-} == --image ]]; then
+    source_type=image
+    shift
+    [[ $# == 2 ]] || usage_error '--image requires an image and a name'
+fi
+[[ $# -ge 1 && $# -le 2 && -n $1 && $1 != -* ]] || usage_error 'expected a source and optional name'
+source=$1
+name=${2-$source-debug}
+[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || usage_error "invalid container name: $name"
+
+runtime=${RUNTIME:-}
+if [[ -z $runtime ]]; then
+    if command -v docker >/dev/null 2>&1; then
+        runtime=docker
+    elif command -v podman >/dev/null 2>&1; then
+        runtime=podman
+    else
+        printf 'dloop: neither docker nor podman found\n' >&2
+        exit 127
+    fi
+fi
+
+if "$runtime" container inspect "$name" >/dev/null 2>&1; then
+    printf 'dloop: container already exists: %s\n' "$name" >&2
+    exit 1
+fi
+
+image=$source
+if [[ $source_type == container ]]; then
+    image=$("$runtime" container commit "$source")
+    printf 'dloop: snapshot image: %s\n' "$image" >&2
+fi
+
+# Keep copies out of the original Compose project's container selection.
+id=$("$runtime" create --name "$name" --pull=never --init --no-healthcheck \
+    --label com.docker.compose.project= --label io.podman.compose.project= \
+    --stop-signal SIGTERM --entrypoint sleep "$image" infinity)
+if "$runtime" start "$id" >/dev/null && "$runtime" exec "$id" sleep 0 >/dev/null; then
+    printf '%s\n' "$id"
+    printf 'dloop: enter with %s exec -it %s /bin/sh\n' "$runtime" "$name" >&2
+else
+    status=$?
+    printf 'dloop: could not keep %s running (the image needs sleep infinity)\n' "$name" >&2
+    "$runtime" rm -fv "$id" >/dev/null || true
+    exit "$status"
+fi

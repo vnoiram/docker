@@ -51,7 +51,7 @@ make clean        # テストの作業ファイル（tests/.tmp）を削除
 `docker` / `podman` は自動判別します（`make RUNTIME=podman ...` で明示可）。
 テストの作業ファイルは実行ごとに削除されます（調査用に残すなら `KEEP_TMP=1`）。ビルドと Compose の起動ログは `tests/.tmp/logs/` に残ります。
 個別のイメージやステージは `./tests/smoke.sh docs-full` のように指定できます。
-`kcov` があれば `KCOV=kcov make test-cli` で `drun`・`dsandbox`・`md2pdf`・`secscan` の行カバレッジを測れます。レポートは `tests/.tmp/cli-coverage-*/kcov-merged/` に出力されます。
+`kcov` があれば `KCOV=kcov make test-cli` で `drun`・`dsandbox`・`dloop`・`md2pdf`・`secscan` の行カバレッジを測れます。レポートは `tests/.tmp/cli-coverage-*/kcov-merged/` に出力されます。
 
 ### bin/drun — カレントディレクトリでツールを実行
 
@@ -72,6 +72,19 @@ DRUN_ARGS="-p 127.0.0.1:8080:8080" drun http-echo
 docker run -d --name debug local/alp-loop
 docker exec -it debug sh
 ```
+
+### bin/dloop — 既存コンテナを調査用に複製
+
+```sh
+bin/dloop app                              # app-debug を起動
+docker exec -it app-debug /bin/sh
+bin/dloop --image local/http-echo:latest echo-debug
+```
+
+- コンテナ名または ID を指定すると、起動中・停止済みどちらでも書き込み層をスナップショットに保存します。起動中の元コンテナは保存中だけ一時停止します。
+- 調査用コピーは `sleep infinity` で待機します。元の起動コマンドとヘルスチェックは実行されません。既存のマウント、マウント先のデータ、ポート公開は引き継ぎません。イメージに `VOLUME` 宣言がある場合は新しいボリュームが作られます。
+- ローカルにある Linux イメージが対象です。イメージ内の `sleep` が `infinity` に対応している必要があります。上の例で入るには `/bin/sh` も必要です。Podman を使う場合は `RUNTIME=podman bin/dloop app` として、以降の操作にも `podman` を使います。
+- 調査後は `docker rm -fv app-debug` でコピーとその匿名ボリュームを削除できます。コンテナから作ったスナップショットが不要なら、実行時に表示された ID を `docker image rm <ID>` に渡します。
 
 ### builder
 
