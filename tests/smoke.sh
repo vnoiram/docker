@@ -193,12 +193,22 @@ t_sshd() {
     check "sshd rejects login without public-key authentication" sshd_refuses "$c" -o PubkeyAuthentication=no
     cleanup "$c"
 
+    # sshd requires the mounted key to be owned by root or the login user.
+    # Create the fixture as container root so it works with any runner UID.
+    rt run --rm --name "$(cname sshd-key-file)" -v "$PWD/$keydir:/keys" \
+        --security-opt label=disable --entrypoint /bin/sh "$(img sshd)" \
+        -c 'install -m 0644 /keys/id_ed25519.pub /keys/mounted.pub'
     c=$(cname sshd-mounted)
-    rt run -d --name "$c" -v "$PWD/$keydir/id_ed25519.pub:/etc/ssh/authorized_keys.d/user:ro" \
+    rt run -d --name "$c" -v "$PWD/$keydir/mounted.pub:/etc/ssh/authorized_keys.d/user:ro" \
         --security-opt label=disable "$(img sshd)" >/dev/null
     rt cp "$keydir/id_ed25519" "$c:/tmp/key" >/dev/null
     rt exec "$c" chmod 600 /tmp/key
-    check "sshd accepts a mounted authorized key" wait_for sshd_login "$c" -i /tmp/key
+    if wait_for sshd_login "$c" -i /tmp/key; then
+        ok "sshd accepts a mounted authorized key"
+    else
+        rt logs "$c" >&2 || true
+        ng "sshd accepts a mounted authorized key"
+    fi
     cleanup "$c"
 
     c=$(cname sshd-no-key)
