@@ -6,7 +6,7 @@ name: s3
 
 services:
   seaweedfs:
-    image: docker.io/chrislusf/seaweedfs:4.56
+    image: docker.io/chrislusf/seaweedfs:4.57
     command:
       - server
       - -dir=/data
