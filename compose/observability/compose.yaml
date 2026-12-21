@@ -35,7 +35,7 @@ services:
       - "${BIND_ADDR:-127.0.0.1}:${LOKI_PORT:-3100}:3100"
 
   grafana:
-    image: docker.io/grafana/grafana:13.3
+    image: docker.io/grafana/grafana:13.4
     environment:
       # Local-only convenience: anonymous admin, no login form.
       # Do not expose this stack beyond localhost.
