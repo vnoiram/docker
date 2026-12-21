@@ -7,7 +7,7 @@ FROM docker.io/zricethezav/gitleaks:v8.30.1 AS gitleaks
 FROM docker.io/aquasec/trivy:0.77.0 AS trivy
 FROM docker.io/hadolint/hadolint:v2.15.1 AS hadolint
 
-FROM docker.io/semgrep/semgrep:1.188.0
+FROM docker.io/semgrep/semgrep:1.189.0
 
 # The mounted repo is owned by the host user; let git read it regardless.
 RUN apk add --no-cache bash shellcheck \
